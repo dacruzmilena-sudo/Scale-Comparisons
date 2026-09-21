@@ -91,6 +91,7 @@ const OVERLAY_DEFINITIONS = [
 const panels = new Map();
 
 let GoogleMap;
+let RenderingType;
 let PlaceAutocompleteElement;
 let nextPanelId = 1;
 
