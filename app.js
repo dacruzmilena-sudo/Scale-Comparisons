@@ -1,4 +1,4 @@
-const APP_VERSION = "print-paper-v1";
+const APP_VERSION = "flat-2d-v1";
 const CSS_PIXELS_PER_INCH = 96;
 const EARTH_RADIUS_METERS = 6378137;
 const FEET_PER_MILE = 5280;
@@ -101,6 +101,7 @@ window.initApp = async function initApp() {
     const placesLibrary = await google.maps.importLibrary("places");
 
     GoogleMap = mapsLibrary.Map;
+    RenderingType = mapsLibrary.RenderingType;
     PlaceAutocompleteElement = placesLibrary.PlaceAutocompleteElement;
 
     installExtraControls();
@@ -120,7 +121,7 @@ window.initApp = async function initApp() {
     DEFAULT_LOCATIONS.forEach((location) => addMapPanel(location));
 
     setStatus(
-      "Ready — 6 map views loaded. All maps are locked to the same ground scale."
+      "Ready — 6 map views loaded in flat 2D. All maps are locked to the same ground scale."
     );
   } catch (error) {
     console.error(error);
@@ -296,11 +297,24 @@ function buildMapOptions(center, zoom, viewKey) {
     center,
     zoom,
     mapTypeId: view.mapTypeId,
+
+    // Force every map view to Google's flat 2D raster renderer.
+    // This overrides vector rendering settings that may be attached
+    // to individual Map IDs in Google Cloud.
+    renderingType: RenderingType.RASTER,
+
+    // Keep fractional zoom because the site's exact ground-scale math
+    // depends on it.
     isFractionalZoomEnabled: true,
+
     mapTypeControl: false,
     streetViewControl: false,
+
+    // Always look straight down and prevent interactive tilt/rotation.
     tilt: 0,
-    heading: 0
+    heading: 0,
+    tiltInteractionEnabled: false,
+    headingInteractionEnabled: false
   };
 
   if (view.mapId) {
