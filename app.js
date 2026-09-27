@@ -60,28 +60,28 @@ const DEFAULT_LOCATIONS = [
 const OVERLAY_DEFINITIONS = [
   {
     key: "quarter-circle",
-    label: "¼ mi circle",
+    label: "¼-mile radius circle",
     miles: 0.25,
     shape: "circle",
     checked: true
   },
   {
     key: "quarter-diamond",
-    label: "¼ mi diamond",
+    label: "¼-mile radius diamond",
     miles: 0.25,
     shape: "diamond",
     checked: false
   },
   {
     key: "half-circle",
-    label: "½ mi circle",
+    label: "½-mile radius circle",
     miles: 0.5,
     shape: "circle",
     checked: false
   },
   {
     key: "half-diamond",
-    label: "½ mi diamond",
+    label: "½-mile radius diamond",
     miles: 0.5,
     shape: "diamond",
     checked: false
