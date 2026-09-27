@@ -150,7 +150,7 @@ function installExtraControls() {
     overlayGroup.className = "overlay-control-group";
 
     const legend = document.createElement("legend");
-    legend.textContent = "Distance overlays";
+    legend.textContent = "Distance overlays — radius from center";
     overlayGroup.appendChild(legend);
 
     for (const definition of OVERLAY_DEFINITIONS) {
