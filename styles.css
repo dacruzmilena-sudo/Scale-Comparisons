@@ -245,7 +245,7 @@ gmp-place-autocomplete {
   z-index: 1;
 
   width: 100%;
-  height: 390px;
+  height: 650px;
 
   background: #050607;
 }
@@ -421,7 +421,7 @@ gmp-place-autocomplete {
   }
 
   .map {
-    height: 330px;
+    height: 500px;
   }
 
   .map-footer {
