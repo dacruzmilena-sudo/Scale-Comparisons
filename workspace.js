@@ -372,29 +372,20 @@
     document.getElementById("large-tile-layout")?.remove();
   }
 
-  function installHelpButton() {
-    if (document.getElementById("lifejacket-help")) return;
+  function installBackToTopButton() {
+    if (document.getElementById("lifejacket-top")) return;
     const button = document.createElement("button");
     button.type = "button";
-    button.id = "lifejacket-help";
-    button.className = "lifejacket-help";
-    button.setAttribute("aria-label", "Open map help");
-    button.setAttribute("aria-haspopup", "dialog");
-    button.title = "Map help";
+    button.id = "lifejacket-top";
+    button.className = "lifejacket-top";
+    button.setAttribute("aria-label", "Back to top");
+    button.title = "Back to top";
     button.innerHTML = '<svg viewBox="0 0 32 32" width="29" height="29" aria-hidden="true"><path d="M10 3h3c0 3 1.2 5 3 5s3-2 3-5h3l6 9-3 16H7L4 12z" fill="#ff973c" stroke="#663314" stroke-width="1.3" stroke-linejoin="round"/><path d="M13 3c0 3 1.2 5 3 5s3-2 3-5M16 8v19M7 13h18M7 21h18" fill="none" stroke="#522d1e" stroke-width="1.8" stroke-linecap="round"/><path d="M9 7l3 2-1 3-3-2m15-3-3 2 1 3 3-2" fill="#fff4dd"/><path d="M13 14h6v4h-6zm0 8h6v4h-6z" fill="#353035"/></svg>';
-    const dialog = document.createElement("dialog");
-    dialog.id = "map-help-dialog";
-    dialog.className = "map-help-dialog";
-    dialog.setAttribute("aria-labelledby", "map-help-title");
-    dialog.innerHTML = '<div class="map-help-header"><h2 id="map-help-title">Map help</h2><button type="button" class="map-help-close" aria-label="Close help">×</button></div><div class="map-help-body"><h3>Set a scale</h3><p>Choose feet per inch, metres per centimetre, or a ratio, then select Apply scale. A ✓ on the map confirms its ground scale.</p><h3>Compare places</h3><p>Search in any tile, choose its View, drag the title bar to reorder, or drag the edges to resize. Reset tile layout restores the larger defaults.</p><h3>White pavement</h3><p>Mapped only uses available road-area polygons. Mapped + estimated fills gaps using road widths. If the service is unavailable, use Retry pavement or a Google map view.</p><h3>Export to scale</h3><p>Choose the paper and orientation, optionally enable the calibration ruler, and click Export / Print PDF. Print at Actual size (100%). Export SVG downloads editable overlays, without aerial imagery.</p></div>';
-    document.body.append(button, dialog);
-    button.addEventListener("click", () => { if (!dialog.open) dialog.showModal(); });
-    dialog.querySelector(".map-help-close").addEventListener("click", () => dialog.close());
-    dialog.addEventListener("close", () => button.focus());
-    dialog.addEventListener("click", event => { if (event.target === dialog) {
-      const r = dialog.getBoundingClientRect();
-      if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
-    }});
+    document.body.append(button);
+    button.addEventListener("click", () => {
+      const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      window.scrollTo({top: 0, behavior: reducedMotion ? "auto" : "smooth"});
+    });
   }
 
   function installSmartTiles() {
@@ -406,7 +397,7 @@
 
     syncColumnCount();
     installToolbarButtons();
-    installHelpButton();
+    installBackToTopButton();
 
     workspace.querySelectorAll(CARD_SELECTOR).forEach(wireCard);
 

@@ -1,4 +1,4 @@
-const APP_VERSION = "physical-scale-pavement-v4";
+const APP_VERSION = "physical-scale-pavement-v5";
 const CSS_PIXELS_PER_INCH = 96;
 const EARTH_RADIUS_METERS = 6378137;
 const FEET_PER_MILE = 5280;
@@ -30,12 +30,11 @@ const MAP_VIEWS = {
     colorScheme: "DARK"
   },
   roadsOnlyWhite: {
-    label: "Roads Only (White — Google styling)",
+    label: "Roads Only (White)",
     mapTypeId: "hybrid",
     mapId: "c5eb7c67b72d5ac28afc71e2"
   },
-  pavementMixed: { label: "White pavement (mapped + estimated)", mapTypeId: "satellite" },
-  pavementMapped: { label: "White pavement (mapped only)", mapTypeId: "satellite" }
+  pavementMixed: { label: "White pavement", mapTypeId: "satellite" }
 };
 
 // Paper sizes used by the site BEFORE opening the browser print dialog.
@@ -428,6 +427,9 @@ function switchMapView(panel, viewKey) {
   );
 
   panel.currentViewKey = viewKey;
+  panel.lastZoomRequest = null;
+  panel.scaleAttempts = 0;
+  panel.scaleSignature = null;
   attachPanelMapListeners(panel);
   WhitePavement.attach(panel);
 
@@ -988,7 +990,6 @@ const WhitePavement = (() => {
   // Private.coffee explicitly supports small projects; the previous public
   // FOSSGIS service discourages interactive third-party map apps.
   const PAVEMENT_ENDPOINT = "https://overpass.private.coffee/api/interpreter";
-  let queue = Promise.resolve();
   const selected = panel => ["pavementMixed", "pavementMapped"].includes(panel.currentViewKey);
   const mixed = panel => panel.currentViewKey === "pavementMixed";
   const wrap = n => ((n + 180) % 360 + 360) % 360 - 180;
@@ -1245,76 +1246,95 @@ const WhitePavement = (() => {
     }
     return {outlines:[],lines,source:"openfreemap"};
   }
-  async function fetchData(boxes,withEstimates=true,refresh=false){
-    const base=JSON.stringify(boxes);
-    const key=(withEstimates?"mixed:":"mapped:")+base;
-    if(!withEstimates && cache.has("mixed:"+base)){
-      try{const previous=await cache.get("mixed:"+base);if(previous.source!=="openfreemap")return previous;}catch{}
-    }
+  let detailActive=0, detailCooldownUntil=0;
+  async function detailedData(boxes,withEstimates,timeoutMs=8000){
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);
+    try{
+      const res=await fetch(PAVEMENT_ENDPOINT,{
+        method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},
+        body:"data="+encodeURIComponent(query(boxes,withEstimates)),signal:controller.signal,credentials:"omit"
+      });
+      if(!res.ok)throw Error(res.status===429?"Pavement service is busy.":"Pavement service is unavailable.");
+      const json=await res.json();
+      if(!Array.isArray(json.elements)||json.remark)throw Error("Pavement data is incomplete.");
+      return {...parse(json.elements),source:"overpass"};
+    }catch(e){
+      if(controller.signal.aborted||e.name==="AbortError"||e.name==="TimeoutError")throw Error("Pavement request timed out.");
+      throw e;
+    }finally{clearTimeout(timer);}
+  }
+  async function fetchData(boxes,withEstimates=true,refresh=false,onPreview){
+    const key=(withEstimates?"mixed:":"mapped:")+JSON.stringify(boxes);
     if(refresh)cache.delete(key);
-    if(cache.has(key)) return cache.get(key);
-    const task=queue.catch(()=>{}).then(async()=>{
-      const controller=new AbortController();
-      const timer=setTimeout(()=>controller.abort(),withEstimates?14000:30000);
-      try{
-        // POST avoids long request URLs, and is recommended by the provider.
-        const res=await fetch(PAVEMENT_ENDPOINT,{
-          method:"POST",
-          headers:{"Content-Type":"application/x-www-form-urlencoded"},
-          body:"data="+encodeURIComponent(query(boxes,withEstimates)),
-          signal:controller.signal,
-          credentials:"omit"
+    let task=cache.get(key);
+    if(!task){
+      const entry={preview:null,promise:null,listeners:new Set()};
+      entry.promise=(async()=>{
+        if(!withEstimates)return detailedData(boxes,false);
+        // Fetch cached vector road tiles immediately, independent of the detailed
+        // service. At neighborhood/block scales try the original OSM geometry
+        // concurrently to improve alignment and use tagged widths where available.
+        const close=boxes.every(b=>(b[2]-b[0])<=0.06 && (b[3]-b[1])<=0.06);
+        const tryDetail=(close||refresh)&&detailActive<2&&(refresh||Date.now()>=detailCooldownUntil);
+        const tiles=fallbackData(boxes).then(data=>{
+          entry.preview=data;
+          for(const notify of entry.listeners)notify(data);
+          return data;
         });
-        if(!res.ok){
-          if(res.status===429)throw Error("Pavement service is busy (429). Wait a minute, then retry.");
-          if(res.status===502||res.status===503||res.status===504)throw Error("Pavement service is temporarily unavailable. Retry or use Google roads.");
-          throw Error("Pavement service returned HTTP "+res.status+". Retry or use Google roads.");
-        }
-        let json;
-        try{json=await res.json();}catch(e){
-          if(controller.signal.aborted)throw Error("Pavement request timed out. Retry or zoom closer.");
-          throw Error("Pavement service returned an unexpected response. Retry or use Google roads.");
-        }
-        if(!Array.isArray(json.elements)||json.remark) throw Error("Pavement data is incomplete. Zoom closer or retry.");
-        return {...parse(json.elements),source:"overpass"};
-      } catch(e) {
-        let error=e;
-        if(controller.signal.aborted||e.name==="AbortError"||e.name==="TimeoutError")error=Error("Pavement request timed out. Retry or zoom closer.");
-        else if(e.name==="TypeError")error=Error("Could not connect to pavement service. Retry or use Google roads.");
-        if(withEstimates){
-          clearTimeout(timer);
-          try{return await fallbackData(boxes);}
-          catch(tileError){throw Error(error.message+" Road tile fallback also unavailable. "+tileError.message);}
-        }
-        throw error;
-      } finally {clearTimeout(timer);}
-    });
-    queue=task.catch(()=>{}).then(()=>new Promise(r=>setTimeout(r,500)));
-    cache.set(key,task);
-    task.catch(()=>{if(cache.get(key)===task)cache.delete(key);});
-    if(cache.size>18)cache.delete(cache.keys().next().value);
-    return task;
+        // Attach a handler immediately even when the detailed request finishes first.
+        tiles.catch(()=>{});
+        if(!tryDetail)return tiles;
+        detailActive++;
+        const detail=detailedData(boxes,true).catch(()=>{
+          detailCooldownUntil=Date.now()+60000;
+          return null;
+        }).finally(()=>{detailActive--;});
+        const result=await detail;
+        if(result&&(result.lines.length||result.outlines.length))return result;
+        return tiles;
+      })();
+      task=entry;cache.set(key,entry);
+      entry.promise.catch(()=>{if(cache.get(key)===entry)cache.delete(key);});
+      if(cache.size>18)cache.delete(cache.keys().next().value);
+    }
+    // The preview uses the very same tile cache across adjacent scales and maps.
+    // It is only rendered for this request's active viewport.
+    if(onPreview&&withEstimates){
+      if(task.preview)onPreview(task.preview);
+      else task.listeners.add(onPreview);
+    }
+    try{return await task.promise;}finally{task.listeners.delete(onPreview);}
+
   }
   function markup(data,f,withEstimates){
     const num=n=>Number(n.toFixed(3));
     const path=points=>points.map((p,i)=>{
       const [x,y]=xy(p,f);return (i?"L":"M")+num(x)+" "+num(y);
     }).join("");
-    const mapped=data.outlines.map(rings=>'<path fill="#fff" fill-rule="evenodd" d="'+rings.map(r=>path(r)+"Z").join("")+'"/>').join("");
+    const intersects=(points,pad=0)=>{
+      let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+      for(const p of points){
+        const [x,y]=xy(p,f);
+        minX=Math.min(minX,x);maxX=Math.max(maxX,x);
+        minY=Math.min(minY,y);maxY=Math.max(maxY,y);
+      }
+      return maxX>=-pad&&minX<=f.width+pad&&maxY>=-pad&&minY<=f.height+pad;
+    };
+    const mapped=data.outlines.filter(rings=>intersects(rings[0])).map(rings=>'<path fill="#fff" fill-rule="evenodd" d="'+rings.map(r=>path(r)+"Z").join("")+'"/>').join("");
     const approx=withEstimates?data.lines.map(line=>{
       const width=meterPixels(line.width,line.points[Math.floor(line.points.length/2)].lat,f.world);
+      if(!intersects(line.points,width/2))return "";
       return '<path fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="'+num(width)+'" d="'+path(line.points)+'"/>';
     }).join(""):"";
     return '<g class="estimated-road-widths">'+approx+'</g><g class="mapped-pavement-outlines">'+mapped+'</g>';
   }
-  const label=(data,withEstimates)=>data.source==="openfreemap"?"Estimated widths only · "+data.lines.length+" road segments":data.outlines.length+" mapped outlines"+(withEstimates?" · "+data.lines.length+" estimated segments":" · mapped only");
-  function status(panel,msg,error=false,estimatedFallback=false){
+  const label=data=>!data.outlines.length&&!data.lines.length?"No road data here":data.outlines.length?"White pavement · widths may be estimated":"White pavement · estimated widths";
+  function status(panel,msg,error=false){
     const s=panel.pavementState;
     if(!s) return;
     s.message.textContent=msg;
     s.badge.classList.toggle("pavement-error",error);
-    s.actions.hidden=!error&&!estimatedFallback;
-    s.retry.textContent=estimatedFallback?"Retry detailed data":"Retry pavement";
+    s.actions.hidden=!error;
   }
   function detach(panel){
     const s=panel.pavementState;
@@ -1332,11 +1352,8 @@ const WhitePavement = (() => {
     const actions=document.createElement("div"), retry=document.createElement("button"), fallback=document.createElement("button");
     actions.className="pavement-actions";actions.hidden=true;
     retry.type="button";retry.textContent="Retry pavement";
-    fallback.type="button";fallback.textContent="Use Google roads";
-    const estimated=document.createElement("button");
-    estimated.type="button";estimated.textContent="Try estimated";
-    estimated.hidden=mixed(panel);
-    actions.append(retry,estimated,fallback);
+    fallback.type="button";fallback.textContent="Use Terrain";
+    actions.append(retry,fallback);
     badge.append(message,credit,actions);
     panel.card.querySelector(".map-shell").append(badge);
     const overlay=new google.maps.OverlayView();
@@ -1344,15 +1361,11 @@ const WhitePavement = (() => {
     panel.pavementState=state;
     retry.addEventListener("click",()=>{
       try{ensure(panel,frame(panel,undefined,undefined,true),true).catch(()=>{});}
-      catch(e){status(panel,e.message,true);}
-    });
-    estimated.addEventListener("click",()=>{
-      const select=panel.card.querySelector(".map-type");
-      if(select){select.value="pavementMixed";select.dispatchEvent(new Event("change",{bubbles:true}));}
+      catch(e){status(panel,"White pavement unavailable here.",true);}
     });
     fallback.addEventListener("click",()=>{
       const select=panel.card.querySelector(".map-type");
-      if(select){select.value="roadsOnlyWhite";select.dispatchEvent(new Event("change",{bubbles:true}));}
+      if(select){select.value="terrain";select.dispatchEvent(new Event("change",{bubbles:true}));}
     });
     overlay.onAdd=()=>{
       const svg=document.createElementNS(NS,"svg");
@@ -1386,30 +1399,36 @@ const WhitePavement = (() => {
     let boxes;
     try{boxes=bounds(f);}catch(e){status(panel,e.message,true);throw e;}
     const key=JSON.stringify(boxes);
-    if(s.key===key && s.data && !(force&&s.data.source==="openfreemap")){s.overlay.draw();return s.data;}
-    const refresh=force&&s.data?.source==="openfreemap";
+    if(s.key===key && s.data && !s.pending && !force){s.overlay.draw();return s.data;}
+    const refresh=force;
     if(s.pendingKey===key && s.pending)return s.pending;
     // Repeated map idle events must not endlessly retry a failing public API.
     // A different viewport, explicit Retry, or export can request fresh data.
     if(!force && s.failedKey===key){status(panel,s.failedMessage,true);throw Error(s.failedMessage);}
     const serial=++s.serial;
     status(panel,"Loading pavement…");
-    s.data=null;s.key=null;if(s.svg)s.svg.innerHTML="";
+    // Leave existing geometry visible while zooming or loading nearby data.
+    s.key=null;
+    s.overlay.draw();
     s.pendingKey=key;
     const pending=(async()=>{
       try{
-        const data=await fetchData(boxes,mixed(panel),refresh);
+        const show=(data,preview=false)=>{
+          if(panel.pavementState!==s||s.serial!==serial)return;
+          s.data=data;
+          if(!preview){s.key=key;s.failedKey=null;s.failedMessage=null;}
+          s.overlay.draw();
+          s.credit.textContent=data.source==="openfreemap"?"OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors":"© OpenStreetMap contributors";
+          status(panel, label(data));
+        };
+        const data=await fetchData(boxes,mixed(panel),refresh,preview=>show(preview,true));
         if(panel.pavementState!==s||s.serial!==serial)return data;
-        s.data=data;s.key=key;s.failedKey=null;s.failedMessage=null;s.overlay.draw();
-        s.credit.textContent=data.source==="openfreemap"?"OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors":"© OpenStreetMap contributors · osm.org/copyright";
-        status(panel, data.outlines.length===0 && !mixed(panel)
-          ? "No mapped pavement outlines here. Try mapped + estimated."
-          : label(data,mixed(panel)),false,data.source==="openfreemap");
+        show(data);
         return data;
       }catch(e){
         if(panel.pavementState===s&&s.serial===serial){
           s.data=null;s.key=null;if(s.svg)s.svg.innerHTML="";
-          s.failedKey=key;s.failedMessage=e.message||"Pavement unavailable.";
+          s.failedKey=key;s.failedMessage="White pavement unavailable here.";
           status(panel,s.failedMessage,true);
         }
         throw e;
@@ -1426,7 +1445,7 @@ const WhitePavement = (() => {
     clearTimeout(s.timer);
     s.timer=setTimeout(()=>{
       try{ensure(panel,frame(panel,undefined,undefined,true)).catch(()=>{});}
-      catch(e){status(panel,e.message,true);}
+      catch(e){status(panel,"White pavement unavailable here.",true);}
     },650);
   }
   async function preparePrint(panel){
@@ -1443,6 +1462,6 @@ const WhitePavement = (() => {
       '<g id="pavement-attribution"><rect x="2" y="'+Math.max(0,h-30)+'" width="270" height="28" fill="#fff" fill-opacity="0.92"/>'+
       '<text x="6" y="'+Math.max(10,h-18)+'" font-size="9" fill="#111">© OpenStreetMap contributors · '+(data.source==="openfreemap"?"estimated widths only":mixed(panel)?"estimated widths included":"mapped only")+'</text><text x="6" y="'+Math.max(20,h-7)+'" font-size="8" fill="#111">'+(data.source==="openfreemap"?"OpenFreeMap · © OpenMapTiles · openstreetmap.org/copyright":"openstreetmap.org/copyright")+'</text></g>';
   }
-  return {selected,attach,detach,schedule,preparePrint,svgFor,frame,bounds,query,parse,widthMeters,markup,xy,meterPixels,joinRings,tileLines,vectorTiles};
+  return {selected,attach,detach,schedule,preparePrint,svgFor,frame,bounds,query,parse,widthMeters,markup,xy,meterPixels,joinRings,tileLines,vectorTiles,fetchData};
 })();
 window.ScaleComparisons.pavement = WhitePavement;
