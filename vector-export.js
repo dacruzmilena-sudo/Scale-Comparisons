@@ -30,19 +30,10 @@
   ];
 
   function getFeetPerInch() {
-    const input = document.getElementById("feet-per-inch");
-    const value = Number(input?.value);
-
-    return Number.isFinite(value) && value > 0
-      ? value
-      : 2000;
+    return window.ScaleComparisons.getFeetPerInch();
   }
-
   function radiusPixels(miles) {
-    return (
-      (miles * FEET_PER_MILE / getFeetPerInch()) *
-      CSS_PIXELS_PER_INCH
-    );
+    return window.ScaleComparisons.radiusPixelsForMiles(miles);
   }
 
   function isEnabled(checkboxId) {
@@ -107,13 +98,21 @@
       throw new Error("Map shell not found.");
     }
 
+    const api = window.ScaleComparisons;
+    if (!api.validScaleInput()) throw new Error("Enter a positive scale value.");
+    const panel = api.getPanel(card);
+    if (!panel || api.scaleError(panel) > api.SCALE_TOLERANCE) {
+      throw new Error("Map scale has not been verified. Apply scale or try another map view before exporting.");
+    }
+    const printFrame = document.getElementById("svg-frame")?.value !== "tile";
+    const sheet = api.getSelectedPrintSheet();
     const rect = shell.getBoundingClientRect();
+    const widthPx = printFrame ? sheet.mapWidth * CSS_PIXELS_PER_INCH : Math.max(1, rect.width);
+    const heightPx = printFrame ? sheet.mapHeight * CSS_PIXELS_PER_INCH : Math.max(1, rect.height);
 
-    const widthPx = Math.max(1, rect.width);
-    const heightPx = Math.max(1, rect.height);
-
-    const widthIn = widthPx / CSS_PIXELS_PER_INCH;
-    const heightIn = heightPx / CSS_PIXELS_PER_INCH;
+    // Explicit point dimensions preserve page size in illustration software (72 pt/in).
+    const widthPt = widthPx * 72 / CSS_PIXELS_PER_INCH;
+    const heightPt = heightPx * 72 / CSS_PIXELS_PER_INCH;
 
     const cx = widthPx / 2;
     const cy = heightPx / 2;
@@ -137,19 +136,24 @@
     return `<?xml version="1.0" encoding="UTF-8"?>
 <svg
   xmlns="http://www.w3.org/2000/svg"
-  width="${widthIn}in"
-  height="${heightIn}in"
+  width="${widthPt}pt"
+  height="${heightPt}pt"
   viewBox="0 0 ${widthPx} ${heightPx}"
 >
   <title>Scale Comparisons Vector Overlays</title>
   <desc>
     Transparent vector overlays exported at 1 inch = ${feetPerInch} feet.
-    SVG artboard matches the current map frame.
+    SVG artboard matches the ${printFrame ? "selected print map area (excluding page margins and footer)" : "current map frame"}.
   </desc>
 
   ${shapes}
+  ${document.getElementById("print-ruler")?.checked
+    ? '<g id="calibration-ruler" stroke="#000" fill="none" stroke-width="1"><path d="M8 8V20M8 14H104M104 8V20"/><text x="8" y="33" stroke="none" fill="#000" font-size="11">1 inch (25.4 mm)</text></g>'
+    : ""}
 </svg>`;
   }
+
+  window.ScaleComparisons.buildSvgForCard = buildSvgForCard;
 
   function downloadSvg(svgText, filename) {
     const blob = new Blob(
@@ -215,7 +219,7 @@
     button.className = "vector-export-button";
     button.textContent = "Export SVG";
     button.title =
-      "Download the active circles and diamonds as editable SVG vectors";
+      "Download editable distance overlays only, at the selected physical scale; not the Google basemap";
 
     button.addEventListener("click", (event) => {
       event.preventDefault();

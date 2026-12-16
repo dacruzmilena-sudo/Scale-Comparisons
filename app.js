@@ -1,4 +1,4 @@
-const APP_VERSION = "flat-2d-v1";
+const APP_VERSION = "physical-scale-v2";
 const CSS_PIXELS_PER_INCH = 96;
 const EARTH_RADIUS_METERS = 6378137;
 const FEET_PER_MILE = 5280;
@@ -48,6 +48,11 @@ const PRINT_PAPERS = {
 
 const PRINT_MARGIN_IN = 0.5;
 const PRINT_FOOTER_ALLOWANCE_IN = 0.35;
+const PRINT_SAFETY_IN = 0.02;
+const SCALE_TOLERANCE = 0.002; // 0.2% local ground-scale tolerance
+let scaleUnit = "ft-in";
+let lastFeetPerInch = 2000;
+let exporting = false;
 let printRestoreState = null;
 
 const DEFAULT_LOCATIONS = [
@@ -91,7 +96,6 @@ const OVERLAY_DEFINITIONS = [
 const panels = new Map();
 
 let GoogleMap;
-let RenderingType;
 let PlaceAutocompleteElement;
 let nextPanelId = 1;
 
@@ -101,7 +105,6 @@ window.initApp = async function initApp() {
     const placesLibrary = await google.maps.importLibrary("places");
 
     GoogleMap = mapsLibrary.Map;
-    RenderingType = mapsLibrary.RenderingType;
     PlaceAutocompleteElement = placesLibrary.PlaceAutocompleteElement;
 
     installExtraControls();
@@ -121,7 +124,7 @@ window.initApp = async function initApp() {
     DEFAULT_LOCATIONS.forEach((location) => addMapPanel(location));
 
     setStatus(
-      "Ready — 6 map views loaded in flat 2D. All maps are locked to the same ground scale."
+      "Ready — 6 map views loaded. Ground scale is checked against the rendered map."
     );
   } catch (error) {
     console.error(error);
@@ -136,6 +139,25 @@ window.initApp = async function initApp() {
 function installExtraControls() {
   const controls = document.querySelector(".controls");
   if (!controls) return;
+
+  const scaleInput = document.getElementById("feet-per-inch");
+  scaleInput.step = "any";
+  scaleInput.min = "0.000001";
+  const scaleLabel = scaleInput.parentElement;
+  const unitSelect = document.createElement("select");
+  unitSelect.id = "scale-unit";
+  unitSelect.setAttribute("aria-label", "Scale units");
+  for (const [value, label] of [["ft-in", "feet per inch"], ["m-cm", "metres per cm"], ["ratio", "ratio 1:N"]]) {
+    unitSelect.add(new Option(label, value));
+  }
+  scaleLabel.replaceChildren(scaleInput, unitSelect);
+  scaleInput.setAttribute("aria-label", "Scale value");
+  unitSelect.addEventListener("change", () => {
+    const feet = getFeetPerInch();
+    scaleUnit = unitSelect.value;
+    scaleInput.value = Number(fromFeetPerInch(feet, scaleUnit).toPrecision(13));
+    applyScaleToAllMaps();
+  });
 
   // Remove the old single overlay dropdown if an older script added it.
   const oldShapeControl = document.querySelector(".shape-control");
@@ -220,7 +242,19 @@ function installExtraControls() {
     orientationSelect.append(portrait, landscape);
     orientationLabel.appendChild(orientationSelect);
 
-    printGroup.append(paperLabel, orientationLabel);
+    const rulerLabel = document.createElement("label");
+    const ruler = document.createElement("input");
+    ruler.type = "checkbox";
+    ruler.id = "print-ruler";
+    rulerLabel.append(ruler, "1-inch calibration ruler");
+    const svgLabel = document.createElement("label");
+    svgLabel.append("SVG frame");
+    const svgFrame = document.createElement("select");
+    svgFrame.id = "svg-frame";
+    svgFrame.add(new Option("Print map area", "print"));
+    svgFrame.add(new Option("Current tile", "tile"));
+    svgLabel.append(svgFrame);
+    printGroup.append(paperLabel, orientationLabel, rulerLabel, svgLabel);
     controls.appendChild(printGroup);
   }
 
@@ -235,42 +269,63 @@ function installExtraControls() {
   }
 }
 
-function getFeetPerInch() {
-  const input = document.getElementById("feet-per-inch");
-  const value = Number(input.value);
-
-  if (!Number.isFinite(value) || value <= 0) {
-    input.value = "2000";
-    return 2000;
-  }
-
+function toFeetPerInch(value, unit) {
+  if (unit === "ratio") return value / 12;
+  if (unit === "m-cm") return value * 2.54 / 0.3048;
   return value;
 }
-
-function zoomForScale(latitude, feetPerInch) {
-  const metersPerPixel = (feetPerInch * 0.3048) / CSS_PIXELS_PER_INCH;
-  const latitudeRadians = latitude * Math.PI / 180;
-
-  const circumferenceAtLatitude =
-    2 *
-    Math.PI *
-    EARTH_RADIUS_METERS *
-    Math.cos(latitudeRadians);
-
-  const zoom = Math.log2(
-    circumferenceAtLatitude / (256 * metersPerPixel)
-  );
-
-  return Math.max(0, Math.min(22, zoom));
+function fromFeetPerInch(value, unit) {
+  if (unit === "ratio") return value * 12;
+  if (unit === "m-cm") return value * 0.3048 / 2.54;
+  return value;
 }
-
-function radiusPixelsForMiles(miles) {
-  const feet = miles * FEET_PER_MILE;
-
-  return (
-    (feet / getFeetPerInch()) *
-    CSS_PIXELS_PER_INCH
-  );
+function validScaleInput() {
+  const input = document.getElementById("feet-per-inch");
+  return input && Number.isFinite(Number(input.value)) && Number(input.value) > 0;
+}
+function getFeetPerInch() {
+  if (validScaleInput()) {
+    const value = toFeetPerInch(Number(document.getElementById("feet-per-inch").value), scaleUnit);
+    if (Number.isFinite(value) && value > 0) lastFeetPerInch = value;
+  }
+  return lastFeetPerInch;
+}
+function scaleText(feet = getFeetPerInch()) {
+  const value = fromFeetPerInch(feet, scaleUnit).toLocaleString(undefined, {maximumSignificantDigits: 9});
+  if (scaleUnit === "ratio") return "1:" + value;
+  return scaleUnit === "m-cm" ? "1 cm = " + value + " m" : '1" = ' + value + "′";
+}
+function groundFeetPerInch(latitude, worldWidth) {
+  return 2 * Math.PI * EARTH_RADIUS_METERS * Math.cos(latitude * Math.PI / 180)
+    / worldWidth * CSS_PIXELS_PER_INCH / 0.3048;
+}
+function zoomForScale(latitude, feetPerInch) {
+  return Math.log2(groundFeetPerInch(latitude, 256) / feetPerInch);
+}
+function radiusPixelsForMiles(miles, feet = getFeetPerInch()) {
+  return miles * FEET_PER_MILE / feet * CSS_PIXELS_PER_INCH;
+}
+// Google Maps' Web Mercator uses a 256-unit world at zoom zero.
+// Read world width from the live OverlayView, rather than assuming setZoom succeeded.
+function measuredFeetPerInch(panel) {
+  const center = panel.map.getCenter();
+  const projection = panel.scaleProbe?.getProjection();
+  const width = projection?.getWorldWidth();
+  if (!center || !Number.isFinite(width) || width <= 0 || Math.abs(center.lat()) >= 85) return null;
+  if (Math.abs(panel.map.getTilt() || 0) > 0.01 || Math.abs((panel.map.getHeading() || 0) % 360) > 0.01) return null;
+  return groundFeetPerInch(center.lat(), width);
+}
+function scaleError(panel) {
+  const actual = measuredFeetPerInch(panel);
+  return actual === null ? Infinity : Math.abs(actual / getFeetPerInch() - 1);
+}
+function attachScaleProbe(panel) {
+  const probe = new google.maps.OverlayView();
+  probe.onAdd = () => {};
+  probe.draw = () => {};
+  probe.onRemove = () => {};
+  panel.scaleProbe = probe;
+  probe.setMap(panel.map);
 }
 
 function overlayIsEnabled(key) {
@@ -297,11 +352,6 @@ function buildMapOptions(center, zoom, viewKey) {
     center,
     zoom,
     mapTypeId: view.mapTypeId,
-
-    // Force every map view to Google's flat 2D raster renderer.
-    // This overrides vector rendering settings that may be attached
-    // to individual Map IDs in Google Cloud.
-    renderingType: RenderingType.RASTER,
 
     // Keep fractional zoom because the site's exact ground-scale math
     // depends on it.
@@ -330,8 +380,11 @@ function buildMapOptions(center, zoom, viewKey) {
 }
 
 function attachPanelMapListeners(panel) {
+  attachScaleProbe(panel);
   panel.map.addListener("idle", () => {
     keepPanelAtSelectedScale(panel);
+    updatePanelOverlays(panel);
+    updateScaleBar(panel);
     updatePanelFooter(panel);
   });
 }
@@ -355,6 +408,7 @@ function switchMapView(panel, viewKey) {
   // A 2D Google Map's Map ID cannot be changed after creation,
   // so switching to/from a cloud style creates a fresh map in
   // the same tile while preserving center and scale.
+  panel.scaleProbe?.setMap(null);
   google.maps.event.clearInstanceListeners(oldMap);
   mapElement.replaceChildren();
 
@@ -431,10 +485,10 @@ function addMapPanel(center) {
     mapElement,
     buildMapOptions(
       initialCenter,
-      zoomForScale(
+      Math.max(0, Math.min(22, zoomForScale(
         initialCenter.lat,
         getFeetPerInch()
-      ),
+      ))),
       initialViewKey
     )
   );
@@ -452,7 +506,6 @@ function addMapPanel(center) {
     coordinates,
     overlayElements,
     scaleBar,
-    adjustingScale: false,
     currentViewKey: initialViewKey
   };
 
@@ -522,6 +575,8 @@ function addMapPanel(center) {
         return;
       }
 
+      panel.scaleProbe?.setMap(null);
+      google.maps.event.clearInstanceListeners(panel.map);
       panels.delete(id);
       card.remove();
       setStatus("Map removed.");
@@ -574,67 +629,51 @@ function firstMapCenter() {
 }
 
 function applyScaleToPanel(panel) {
-  const center =
-    panel.map.getCenter();
-
-  if (!center) return;
-
-  panel.adjustingScale = true;
-
-  panel.map.setZoom(
-    zoomForScale(
-      center.lat(),
-      getFeetPerInch()
-    )
-  );
-
+  panel.lastZoomRequest = null;
+  panel.scaleAttempts = 0;
+  keepPanelAtSelectedScale(panel);
   updatePanelOverlays(panel);
   updateScaleBar(panel);
   updatePanelFooter(panel);
 }
 
 function applyScaleToAllMaps() {
-  for (const panel of panels.values()) {
-    applyScaleToPanel(panel);
+  if (!validScaleInput()) {
+    setStatus("Enter a positive scale value.", true);
+    return;
   }
-
-  setStatus(
-    `Applied 1 inch = ${getFeetPerInch().toLocaleString()} feet to every map.`
-  );
+  for (const panel of panels.values()) applyScaleToPanel(panel);
+  setStatus("Requested " + scaleText() + " for every map. Check each map’s scale status.");
 }
 
 function keepPanelAtSelectedScale(panel) {
-  if (panel.adjustingScale) {
-    panel.adjustingScale = false;
+  const center = panel.map.getCenter();
+  const current = panel.map.getZoom();
+  if (!center || !Number.isFinite(current)) return;
+  const desired = getFeetPerInch();
+  const actual = measuredFeetPerInch(panel);
+  if (actual !== null && Math.abs(actual / desired - 1) <= SCALE_TOLERANCE) {
+    panel.lastZoomRequest = null;
+    panel.scaleAttempts = 0;
     return;
   }
-
-  const center =
-    panel.map.getCenter();
-
-  const currentZoom =
-    panel.map.getZoom();
-
-  if (
-    !center ||
-    typeof currentZoom !== "number"
-  ) {
-    return;
+  // Calibrate against the live projection if available. A zoom increment of
+  // log2(actual/desired) corrects the ground metres per CSS pixel.
+  const target = actual !== null ? current + Math.log2(actual / desired) : zoomForScale(center.lat(), desired);
+  if (!Number.isFinite(target)) return;
+  const clamped = Math.max(0, Math.min(22, target));
+  const signature = [center.lat().toFixed(6), desired.toPrecision(12)].join("/");
+  if (panel.scaleSignature !== signature) {
+    panel.scaleSignature = signature;
+    panel.scaleAttempts = 0;
+    panel.lastZoomRequest = null;
   }
-
-  const targetZoom =
-    zoomForScale(
-      center.lat(),
-      getFeetPerInch()
-    );
-
-  if (
-    Math.abs(
-      currentZoom - targetZoom
-    ) > 0.01
-  ) {
-    panel.adjustingScale = true;
-    panel.map.setZoom(targetZoom);
+  const request = [clamped.toFixed(7), current.toFixed(7)].join("/");
+  // Bound retries so unavailable fractional zoom or map limits cannot loop.
+  if (Math.abs(current - clamped) > 0.0001 && panel.lastZoomRequest !== request && (panel.scaleAttempts || 0) < 4) {
+    panel.lastZoomRequest = request;
+    panel.scaleAttempts = (panel.scaleAttempts || 0) + 1;
+    panel.map.setZoom(clamped);
   }
 }
 
@@ -654,14 +693,14 @@ function updatePanelOverlays(panel) {
 
     const radiusPx =
       radiusPixelsForMiles(
-        definition.miles
+        definition.miles, measuredFeetPerInch(panel) || getFeetPerInch()
       );
 
     overlay.hidden = false;
 
     if (definition.shape === "circle") {
       const diameterPx =
-        radiusPx * 2;
+        radiusPx * 2 + 6; // CSS border centreline represents the radius
 
       overlay.style.width =
         `${diameterPx}px`;
@@ -683,7 +722,7 @@ function updatePanelOverlays(panel) {
         from the center.
       */
       const sidePx =
-        radiusPx * Math.SQRT2;
+        radiusPx * Math.SQRT2 + 6;
 
       overlay.style.width =
         `${sidePx}px`;
@@ -702,28 +741,20 @@ function updateAllOverlays() {
 
 function updateScaleBar(panel) {
   if (!panel.scaleBar) return;
-
-  panel.scaleBar.label.textContent =
-    `1" = ${getFeetPerInch().toLocaleString()}′`;
-
-  /*
-    This line is exactly 1 CSS inch.
-    It is physically exact in a PDF printed/exported
-    at 100% / Actual size.
-  */
-  panel.scaleBar.line.style.width = "1in";
+  const actual = measuredFeetPerInch(panel);
+  panel.scaleBar.label.textContent = actual === null ? "Scale checking…" : scaleText(scaleError(panel) <= SCALE_TOLERANCE ? getFeetPerInch() : actual);
+  panel.scaleBar.line.style.width = scaleUnit === "m-cm" ? "1cm" : "1in";
+  if (scaleUnit === "ratio" && actual !== null) panel.scaleBar.label.textContent += " · 1 in = " + actual.toLocaleString(undefined, {maximumSignificantDigits: 6}) + " ft";
 }
 
 function updatePanelFooter(panel) {
-  const center =
-    panel.map.getCenter();
-
+  const center = panel.map.getCenter();
   if (!center) return;
-
-  panel.coordinates.textContent =
-    `${center.lat().toFixed(5)}, ` +
-    `${center.lng().toFixed(5)} · ` +
-    `1" = ${getFeetPerInch().toLocaleString()}′`;
+  const actual = measuredFeetPerInch(panel);
+  const checked = scaleError(panel) <= SCALE_TOLERANCE;
+  panel.coordinates.textContent = center.lat().toFixed(5) + ", " + center.lng().toFixed(5)
+    + " · " + (actual === null ? "Checking scale…" : checked ? scaleText() + " ✓" : "Scale mismatch: " + scaleText(actual));
+  panel.card.dataset.scaleVerified = String(checked);
 }
 
 function getSelectedPrintSheet() {
@@ -748,7 +779,7 @@ function getSelectedPrintSheet() {
 
   const mapHeight = Math.max(
     1,
-    pageHeight - PRINT_MARGIN_IN * 2 - PRINT_FOOTER_ALLOWANCE_IN
+    pageHeight - PRINT_MARGIN_IN * 2 - PRINT_FOOTER_ALLOWANCE_IN - PRINT_SAFETY_IN
   );
 
   return {
@@ -797,9 +828,7 @@ function restoreAfterPrint() {
   if (!printRestoreState) return;
 
   document.body.classList.remove("print-preparing");
-
-  const prepStyle = document.getElementById("print-prep-style");
-  if (prepStyle) prepStyle.remove();
+  document.getElementById("dynamic-print-page-style")?.remove();
 
   for (const item of printRestoreState) {
     if (item.center) {
@@ -813,108 +842,111 @@ function restoreAfterPrint() {
   printRestoreState = null;
 }
 
-function waitForMapIdle(panel, timeoutMs = 1800) {
+function waitForMapIdle(panel, timeoutMs = 3500) {
   return new Promise((resolve) => {
     let done = false;
-
-    const finish = () => {
+    const finish = (idle) => {
       if (done) return;
       done = true;
-      resolve();
+      clearTimeout(timer);
+      listener.remove();
+      resolve(idle);
     };
-
-    google.maps.event.addListenerOnce(panel.map, "idle", finish);
-    window.setTimeout(finish, timeoutMs);
+    const listener = google.maps.event.addListenerOnce(panel.map, "idle", () => finish(true));
+    const timer = window.setTimeout(() => finish(false), timeoutMs);
   });
+}
+
+function nextFrame() {
+  return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+function isPrintFrameCorrect(panel, sheet) {
+  const expectedWidth = sheet.mapWidth * CSS_PIXELS_PER_INCH;
+  const expectedHeight = sheet.mapHeight * CSS_PIXELS_PER_INCH;
+  return [panel.card.querySelector(".map-shell"), panel.map.getDiv()].every(element => {
+    const rect = element.getBoundingClientRect();
+    return Math.abs(rect.width - expectedWidth) < 0.1 && Math.abs(rect.height - expectedHeight) < 0.1;
+  });
+}
+function updatePrintRulers() {
+  const enabled = document.getElementById("print-ruler")?.checked;
+  for (const panel of panels.values()) {
+    let ruler = panel.card.querySelector(".print-calibration");
+    if (!ruler) {
+      ruler = document.createElement("div");
+      ruler.className = "print-calibration";
+      ruler.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="1.05in" height="0.15in" viewBox="0 0 100.8 14.4" aria-label="One inch between tick centers"><path d="M2.4 2V12M2.4 7H98.4M98.4 2V12" fill="none" stroke="black" stroke-width="1"/></svg><span>1 inch (25.4 mm)</span>';
+      panel.card.querySelector(".map-footer").append(ruler);
+    }
+    ruler.hidden = !enabled;
+  }
 }
 
 async function prepareMapsForPrint(sheet) {
   rememberPrintState();
   installDynamicPageRule(sheet);
-
-  document.documentElement.style.setProperty(
-    "--print-map-width",
-    `${sheet.mapWidth}in`
-  );
-
-  document.documentElement.style.setProperty(
-    "--print-map-height",
-    `${sheet.mapHeight}in`
-  );
-
-  const widthPx = sheet.mapWidth * CSS_PIXELS_PER_INCH;
-  const heightPx = sheet.mapHeight * CSS_PIXELS_PER_INCH;
-
-  let prepStyle = document.getElementById("print-prep-style");
-
-  if (!prepStyle) {
-    prepStyle = document.createElement("style");
-    prepStyle.id = "print-prep-style";
-    document.head.appendChild(prepStyle);
-  }
-
-  // Resize the LIVE maps before opening print preview so Google actually
-  // renders the extra geographic extent available on the selected sheet.
-  prepStyle.textContent = `
-    body.print-preparing #map-grid.smart-tile-workspace {
-      display: block !important;
-      overflow: visible !important;
-    }
-
-    body.print-preparing #map-grid.smart-tile-workspace > .smart-map-tile {
-      width: ${widthPx}px !important;
-      height: auto !important;
-      margin: 12px auto !important;
-      display: flex !important;
-    }
-
-    body.print-preparing .smart-map-tile .map-shell,
-    body.print-preparing .smart-map-tile .map {
-      width: ${widthPx}px !important;
-      height: ${heightPx}px !important;
-      flex: none !important;
-    }
-  `;
-
+  document.documentElement.style.setProperty("--print-map-width", sheet.mapWidth + "in");
+  document.documentElement.style.setProperty("--print-map-height", sheet.mapHeight + "in");
+  updatePrintRulers();
   document.body.classList.add("print-preparing");
-
-  const idlePromises = [];
-
-  for (const item of printRestoreState) {
-    const { panel, center } = item;
-
+  await nextFrame(); // commit exact map and footer dimensions before requesting redraw
+  const waits = printRestoreState.map(({panel, center}) => {
+    const idle = waitForMapIdle(panel);
     google.maps.event.trigger(panel.map, "resize");
-
-    if (center) {
-      panel.map.setCenter(center);
-    }
-
+    if (center) panel.map.setCenter(center);
+    panel.map.setTilt(0);
+    panel.map.setHeading(0);
     applyScaleToPanel(panel);
-    idlePromises.push(waitForMapIdle(panel));
+    return idle;
+  });
+  await Promise.all(waits);
+  await nextFrame();
+  // An idle event can precede a corrective zoom; poll the actual projection.
+  const deadline = Date.now() + 4500;
+  while (Date.now() < deadline && Array.from(panels.values()).some(panel =>
+      scaleError(panel) > SCALE_TOLERANCE || !isPrintFrameCorrect(panel, sheet))) {
+    await new Promise(resolve => setTimeout(resolve, 120));
   }
-
-  await Promise.all(idlePromises);
+  const failed = Array.from(panels.values()).filter(panel =>
+    scaleError(panel) > SCALE_TOLERANCE || !isPrintFrameCorrect(panel, sheet));
+  if (failed.length) throw new Error("Scale or page dimensions could not be verified for map(s) " +
+    failed.map(panel => panel.card.dataset.tileNumber || panel.id).join(", ") +
+    ". Try another map view or a less extreme scale.");
+  for (const panel of panels.values()) {
+    updatePanelOverlays(panel);
+    updateScaleBar(panel);
+    updatePanelFooter(panel);
+  }
 }
 
 async function exportMaps() {
+  if (exporting) return;
+  if (!validScaleInput()) return setStatus("Enter a positive scale value before exporting.", true);
+  exporting = true;
+  const button = document.getElementById("export-maps");
+  button.disabled = true;
   const sheet = getSelectedPrintSheet();
-
-  setStatus(
-    `Preparing ${sheet.paper.label} ${sheet.orientation}. ` +
-    "The maps are redrawing to the printable extent at the selected scale…"
-  );
-
-  await prepareMapsForPrint(sheet);
-
-  setStatus(
-    `Print ready: ${sheet.paper.label} ${sheet.orientation}. ` +
-    "In the print dialog, use the SAME paper/orientation and 100% / Actual size."
-  );
-
-  window.setTimeout(() => window.print(), 150);
+  try {
+    setStatus("Preparing and verifying each map at " + scaleText() + "…");
+    await prepareMapsForPrint(sheet);
+    setStatus("Verified map scale. Print at 100% / Actual size, matching paper and orientation; turn off headers and footers.");
+    window.print();
+  } catch (error) {
+    restoreAfterPrint();
+    setStatus(error.message, true);
+  } finally {
+    exporting = false;
+    button.disabled = false;
+  }
 }
 
 window.addEventListener("afterprint", restoreAfterPrint);
+window.ScaleComparisons = {
+  getFeetPerInch, scaleText, getSelectedPrintSheet, validScaleInput,
+  getPanel: card => panels.get(Number(card.dataset.panelId)),
+  scaleError, SCALE_TOLERANCE, toFeetPerInch, fromFeetPerInch,
+  zoomForScale, groundFeetPerInch, radiusPixelsForMiles
+};
 
 function setStatus(
   message,

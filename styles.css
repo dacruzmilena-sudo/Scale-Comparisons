@@ -377,11 +377,11 @@ gmp-place-autocomplete {
 }
 
 .custom-scale-line::before {
-  left: 0;
+  left: -1.5px;
 }
 
 .custom-scale-line::after {
-  right: 0;
+  right: -1.5px;
 }
 
 /* ---- Footer ---- */
@@ -519,5 +519,81 @@ gmp-place-autocomplete {
   .custom-scale-line::after {
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+  }
+}
+
+/* Print and pre-print layouts use precisely the same map rectangle.
+   No border, flex shrink, grid padding or responsive reflow may rescale it. */
+.print-calibration { display: none; }
+body.print-preparing #map-grid.smart-tile-workspace,
+body.print-preparing #map-grid {
+  display: block !important;
+  width: var(--print-map-width) !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  background: none !important;
+  overflow: visible !important;
+}
+body.print-preparing #map-grid > .map-card {
+  display: flex !important;
+  flex-direction: column !important;
+  width: var(--print-map-width) !important;
+  height: auto !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  margin: 0 !important;
+  overflow: visible !important;
+  break-inside: avoid;
+}
+body.print-preparing #map-grid .map-card-header,
+body.print-preparing #map-grid .tile-drag-bar,
+body.print-preparing #map-grid .tile-resize-handle,
+body.print-preparing #map-grid .map-footer label,
+body.print-preparing #map-grid .vector-export-button {
+  display: none !important;
+}
+body.print-preparing #map-grid.smart-tile-workspace > .map-card .map-shell,
+body.print-preparing #map-grid.smart-tile-workspace > .map-card .map,
+body.print-preparing #map-grid .map-shell,
+body.print-preparing #map-grid .map {
+  width: var(--print-map-width) !important;
+  height: var(--print-map-height) !important;
+  min-height: 0 !important;
+  flex: none !important;
+}
+body.print-preparing #map-grid.smart-tile-workspace > .map-card .map-footer,
+body.print-preparing #map-grid .map-footer {
+  box-sizing: border-box;
+  width: var(--print-map-width) !important;
+  height: 0.35in !important;
+  min-height: 0 !important;
+  flex: none !important;
+  padding: 0 0.04in !important;
+  border: 0 !important;
+  background: white !important;
+  color: black !important;
+  font-size: 8pt !important;
+  white-space: nowrap;
+}
+body.print-preparing .print-calibration:not([hidden]) {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: center;
+  font: 7pt Arial, sans-serif;
+  color: black;
+}
+@media print {
+  html, body { margin: 0 !important; padding: 0 !important; color-scheme: light; }
+  body.print-preparing #map-grid > .map-card { break-after: page; page-break-after: always; }
+  body.print-preparing #map-grid > .map-card:last-child { break-after: auto; page-break-after: auto; }
+  /* Browser Ctrl+P bypasses the asynchronous scale and layout check. */
+  body:not(.print-preparing) #map-grid { display: none !important; }
+  body:not(.print-preparing)::before {
+    content: "Use Export / Print PDF in the website to prepare and verify map scale before printing.";
+    display: block;
+    color: black;
   }
 }

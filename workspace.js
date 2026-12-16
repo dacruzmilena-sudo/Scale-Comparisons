@@ -47,6 +47,7 @@
   }
 
   function syncColumnCount() {
+    if (document.body.classList.contains("print-preparing")) return;
     const workspace = getWorkspace();
     if (!workspace) return;
 
