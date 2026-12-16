@@ -2,17 +2,17 @@
   const WORKSPACE_ID = "map-grid";
   const CARD_SELECTOR = ".map-card";
 
-  // Horizontal sizing uses fine grid units so width changes are close
-  // to the vertical resize rhythm. A normal tile starts 6 units wide.
-  // Depending on browser width, one horizontal step is usually ~55–65 px.
+  // Fine grid units keep resizing granular while default tiles take half
+  // the desktop width or the entire width on narrower displays.
   const MIN_COLUMN_WIDTH = 45;
   const MAX_COLUMNS = 30;
   const GRID_GAP = 12;
 
-  const DEFAULT_COL_SPAN = 6;
-  const DEFAULT_ROW_SPAN = 7;
+  const PREFERRED_TILE_WIDTH = 550;
+  const MIN_TILE_WIDTH = 350;
+  const DEFAULT_ROW_SPAN = 9;
 
-  const MIN_ROW_SPAN = 5;
+  const MIN_ROW_SPAN = 8;
   const MAX_ROW_SPAN = 16;
 
   let nextTileNumber = 1;
@@ -37,13 +37,25 @@
     const workspace = getWorkspace();
     if (!workspace) return 1;
 
-    const width = workspace.clientWidth || window.innerWidth;
+    const width = usableWidth(workspace);
+    let columns = clamp(Math.floor((width + GRID_GAP) / (MIN_COLUMN_WIDTH + GRID_GAP)), 1, MAX_COLUMNS);
+    // An even grid lets two normal-width tiles occupy the entire desktop row.
+    if (columns > 1 && columns % 2) columns--;
+    return columns;
+  }
 
-    return clamp(
-      Math.floor((width + GRID_GAP) / (MIN_COLUMN_WIDTH + GRID_GAP)),
-      1,
-      MAX_COLUMNS
-    );
+  function usableWidth(workspace = getWorkspace()) {
+    return Math.max(1, (workspace?.clientWidth || window.innerWidth) - 2 * GRID_GAP);
+  }
+
+  function defaultColumnSpan(columns, width = usableWidth()) {
+    return width >= 2 * PREFERRED_TILE_WIDTH + GRID_GAP
+      ? Math.max(1, Math.floor(columns / 2)) : columns;
+  }
+
+  function minimumColumnSpan(columns, width = usableWidth()) {
+    const unit = (width + GRID_GAP) / columns;
+    return clamp(Math.ceil((MIN_TILE_WIDTH + GRID_GAP) / unit), 1, columns);
   }
 
   function syncColumnCount() {
@@ -55,10 +67,9 @@
     workspace.style.setProperty("--workspace-columns", String(columns));
 
     getCards().forEach((card) => {
-      const currentCols = getColSpan(card);
-      if (currentCols > columns) {
-        setSpans(card, columns, getRowSpan(card));
-      }
+      const fraction = Number(card.dataset.widthFraction);
+      const desired = fraction > 0 ? fraction * columns : defaultColumnSpan(columns);
+      setSpans(card, desired, getRowSpan(card));
     });
   }
 
@@ -74,7 +85,7 @@
   }
 
   function getColSpan(card) {
-    return Number(card.dataset.colSpan) || DEFAULT_COL_SPAN;
+    return Number(card.dataset.colSpan) || defaultColumnSpan(getColumnCount());
   }
 
   function getRowSpan(card) {
@@ -84,7 +95,7 @@
   function setSpans(card, colSpan, rowSpan) {
     const columns = getColumnCount();
 
-    const safeCols = clamp(Math.round(colSpan), 1, columns);
+    const safeCols = clamp(Math.round(colSpan), minimumColumnSpan(columns), columns);
     const safeRows = clamp(
       Math.round(rowSpan),
       MIN_ROW_SPAN,
@@ -121,7 +132,7 @@
     const totalGap = GRID_GAP * Math.max(0, columns - 1);
 
     const columnWidth =
-      (workspace.clientWidth - totalGap) / columns;
+      (usableWidth(workspace) - totalGap) / columns;
 
     const rowHeight =
       parseFloat(computed.getPropertyValue("--grid-row-height")) || 56;
@@ -286,6 +297,9 @@
             startCols + horizontalDelta,
             startRows + verticalDelta
           );
+          if (direction.includes("e") || direction.includes("w")) {
+            card.dataset.widthFraction = String(getColSpan(card) / getColumnCount());
+          }
         };
 
         const onEnd = () => {
@@ -319,7 +333,7 @@
     const tileNumber = nextTileNumber++;
     card.dataset.tileNumber = String(tileNumber);
 
-    setSpans(card, DEFAULT_COL_SPAN, DEFAULT_ROW_SPAN);
+    setSpans(card, defaultColumnSpan(getColumnCount()), DEFAULT_ROW_SPAN);
 
     addDragBar(card, tileNumber);
     addResizeHandles(card);
@@ -329,23 +343,8 @@
     syncColumnCount();
 
     getCards().forEach((card) => {
-      setSpans(card, DEFAULT_COL_SPAN, DEFAULT_ROW_SPAN);
-    });
-
-    notifyMapResize();
-  }
-
-  function makeTilesLarger() {
-    syncColumnCount();
-
-    const columns = getColumnCount();
-    const preferredWidth = Math.min(
-      columns,
-      DEFAULT_COL_SPAN + 2
-    );
-
-    getCards().forEach((card) => {
-      setSpans(card, preferredWidth, 9);
+      delete card.dataset.widthFraction;
+      setSpans(card, defaultColumnSpan(getColumnCount()), DEFAULT_ROW_SPAN);
     });
 
     notifyMapResize();
@@ -370,17 +369,32 @@
 
     resetButton.onclick = resetTiles;
 
-    let largeButton = document.getElementById("large-tile-layout");
+    document.getElementById("large-tile-layout")?.remove();
+  }
 
-    if (!largeButton) {
-      largeButton = document.createElement("button");
-      largeButton.id = "large-tile-layout";
-      largeButton.type = "button";
-      largeButton.textContent = "Make tiles larger";
-      controls.appendChild(largeButton);
-    }
-
-    largeButton.onclick = makeTilesLarger;
+  function installHelpButton() {
+    if (document.getElementById("lifejacket-help")) return;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = "lifejacket-help";
+    button.className = "lifejacket-help";
+    button.setAttribute("aria-label", "Open map help");
+    button.setAttribute("aria-haspopup", "dialog");
+    button.title = "Map help";
+    button.innerHTML = '<svg viewBox="0 0 32 32" width="29" height="29" aria-hidden="true"><path d="M10 3h3c0 3 1.2 5 3 5s3-2 3-5h3l6 9-3 16H7L4 12z" fill="#ff973c" stroke="#663314" stroke-width="1.3" stroke-linejoin="round"/><path d="M13 3c0 3 1.2 5 3 5s3-2 3-5M16 8v19M7 13h18M7 21h18" fill="none" stroke="#522d1e" stroke-width="1.8" stroke-linecap="round"/><path d="M9 7l3 2-1 3-3-2m15-3-3 2 1 3 3-2" fill="#fff4dd"/><path d="M13 14h6v4h-6zm0 8h6v4h-6z" fill="#353035"/></svg>';
+    const dialog = document.createElement("dialog");
+    dialog.id = "map-help-dialog";
+    dialog.className = "map-help-dialog";
+    dialog.setAttribute("aria-labelledby", "map-help-title");
+    dialog.innerHTML = '<div class="map-help-header"><h2 id="map-help-title">Map help</h2><button type="button" class="map-help-close" aria-label="Close help">×</button></div><div class="map-help-body"><h3>Set a scale</h3><p>Choose feet per inch, metres per centimetre, or a ratio, then select Apply scale. A ✓ on the map confirms its ground scale.</p><h3>Compare places</h3><p>Search in any tile, choose its View, drag the title bar to reorder, or drag the edges to resize. Reset tile layout restores the larger defaults.</p><h3>White pavement</h3><p>Mapped only uses available road-area polygons. Mapped + estimated fills gaps using road widths. If the service is unavailable, use Retry pavement or a Google map view.</p><h3>Export to scale</h3><p>Choose the paper and orientation, optionally enable the calibration ruler, and click Export / Print PDF. Print at Actual size (100%). Export SVG downloads editable overlays, without aerial imagery.</p></div>';
+    document.body.append(button, dialog);
+    button.addEventListener("click", () => { if (!dialog.open) dialog.showModal(); });
+    dialog.querySelector(".map-help-close").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => button.focus());
+    dialog.addEventListener("click", event => { if (event.target === dialog) {
+      const r = dialog.getBoundingClientRect();
+      if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
+    }});
   }
 
   function installSmartTiles() {
@@ -392,6 +406,7 @@
 
     syncColumnCount();
     installToolbarButtons();
+    installHelpButton();
 
     workspace.querySelectorAll(CARD_SELECTOR).forEach(wireCard);
 

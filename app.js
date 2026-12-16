@@ -1,4 +1,4 @@
-const APP_VERSION = "physical-scale-pavement-v3";
+const APP_VERSION = "physical-scale-pavement-v4";
 const CSS_PIXELS_PER_INCH = 96;
 const EARTH_RADIUS_METERS = 6378137;
 const FEET_PER_MILE = 5280;
@@ -985,6 +985,9 @@ const WhitePavement = (() => {
   const WIDTHS = {motorway: 10, trunk: 10, primary: 10, secondary: 8, tertiary: 7,
     unclassified: 6, residential: 6, living_street: 5, service: 4, road: 6};
   const cache = new Map();
+  // Private.coffee explicitly supports small projects; the previous public
+  // FOSSGIS service discourages interactive third-party map apps.
+  const PAVEMENT_ENDPOINT = "https://overpass.private.coffee/api/interpreter";
   let queue = Promise.resolve();
   const selected = panel => ["pavementMixed", "pavementMapped"].includes(panel.currentViewKey);
   const mixed = panel => panel.currentViewKey === "pavementMixed";
@@ -1114,33 +1117,179 @@ const WhitePavement = (() => {
     if(east>180) return [[south,west,north,180],[south,-180,north,east-360]];
     return [[south,west,north,east]];
   }
-  function query(boxes){
+  function query(boxes,withEstimates=true){
     const parts=boxes.flatMap(box=>{
       const b="("+box.join(",")+")";
       return [
-        'way["highway"~"^('+ROAD+')$"]'+b+';',
+        'way["highway"~"^('+ROAD+')$"]'+(withEstimates?'':'["area"="yes"]')+b+';',
         'way["area:highway"~"^('+ROAD+')$"]'+b+';',
         'relation["area:highway"~"^('+ROAD+')$"]'+b+';',
         'relation["highway"~"^('+ROAD+')$"]["area"="yes"]'+b+';'
       ];
     });
-    return "[out:json][timeout:25];("+parts.join("")+");out geom;";
+    return "[out:json][timeout:22];("+parts.join("")+");out geom;";
   }
-  async function fetchData(boxes){
-    const key=JSON.stringify(boxes);
+  // OpenFreeMap is an independent, prebuilt OSM source. It supplies road
+  // centerlines, not surveyed pavement boundaries. Use only in estimated mode.
+  const tileCache=new Map(), TILE_Z=14, TILE_LIMIT=48;
+  function pbfFields(bytes){
+    let i=0;
+    function uint(){let n=0,m=1,c;do{if(i>=bytes.length||m>2**70)throw Error("Invalid vector tile.");c=bytes[i++];n+=(c&127)*m;m*=128;}while(c&128);return n;}
+    const out=[];
+    while(i<bytes.length){
+      const tag=uint(),wire=tag%8,num=Math.floor(tag/8);
+      if(wire===0)out.push({num,wire,value:uint()});
+      else if(wire===2){const len=uint();if(i+len>bytes.length)throw Error("Truncated vector tile.");out.push({num,wire,value:bytes.subarray(i,i+len)});i+=len;}
+      else if(wire===1||wire===5){const len=wire===1?8:4;if(i+len>bytes.length)throw Error("Truncated vector tile.");out.push({num,wire,value:bytes.subarray(i,i+len)});i+=len;}
+      else throw Error("Unsupported vector tile encoding.");
+    }
+    return out;
+  }
+  function packed(bytes){
+    if(!bytes)return [];
+    let n=0,m=1,values=[];
+    for(const c of bytes){n+=(c&127)*m;if(c&128)m*=128;else{values.push(n);n=0;m=1;}}
+    if(m!==1)throw Error("Truncated vector geometry.");
+    return values;
+  }
+  const utf8=bytes=>new TextDecoder().decode(bytes);
+  function tileLines(bytes,tileX,tileY,z=TILE_Z){
+    const lines=[],n=2**z;
+    const point=(x,y,extent)=>({lon:wrap((tileX+x/extent)/n*360-180),lat:inverseY((tileY+y/extent)/n)});
+    const signed=v=>v%2?-(v+1)/2:v/2;
+    for(const field of pbfFields(bytes)){
+      if(field.num!==3||field.wire!==2)continue;
+      const fields=pbfFields(field.value);
+      const name=fields.find(x=>x.num===1);
+      if(!name||utf8(name.value)!=="transportation")continue;
+      const extent=fields.find(x=>x.num===5)?.value||4096;
+      const keys=fields.filter(x=>x.num===3).map(x=>utf8(x.value));
+      const values=fields.filter(x=>x.num===4).map(x=>{
+        const v=pbfFields(x.value)[0];
+        if(!v)return "";
+        if(v.num===1&&v.wire===2)return utf8(v.value);
+        if(v.num===6)return signed(v.value);
+        if(v.wire===0)return String(v.value);
+        return "";
+      });
+      for(const feature of fields.filter(x=>x.num===2)){
+        const f=pbfFields(feature.value);
+        if(f.find(x=>x.num===3)?.value!==2)continue; // line features only
+        const tags={},pairs=packed(f.find(x=>x.num===2)?.value);
+        for(let k=0;k+1<pairs.length;k+=2)tags[keys[pairs[k]]]=values[pairs[k+1]];
+        let type=ROAD_RE.test(tags.subclass||"")?tags.subclass:tags.class;
+        if(type==="minor")type="residential";
+        if(tags.ramp==="1"&&["motorway","trunk","primary","secondary","tertiary"].includes(type))type+="_link";
+        const attributes={...tags,highway:type,tunnel:tags.brunnel==="tunnel"?"yes":""};
+        if(!allowed(attributes))continue;
+        const commands=packed(f.find(x=>x.num===4)?.value);
+        let x=0,y=0,i=0,pts=[];
+        function emit(){if(pts.length>1)lines.push({points:pts,width:widthMeters(attributes)});pts=[];}
+        while(i<commands.length){
+          const cmd=commands[i++],id=cmd%8,count=Math.floor(cmd/8);
+          if((id!==1&&id!==2)||count===0||i+count*2>commands.length)break;
+          for(let k=0;k<count;k++){
+            x+=signed(commands[i++]);y+=signed(commands[i++]);
+            if(id===1)emit();
+            pts.push(point(x,y,extent));
+          }
+        }
+        emit();
+      }
+    }
+    return lines;
+  }
+  function vectorTiles(boxes){
+    const n=2**TILE_Z,items=new Map();
+    for(const [south,west,north,east] of boxes){
+      const x0=Math.max(0,Math.floor((west+180)/360*n)),x1=Math.min(n-1,Math.floor((east+180)/360*n));
+      const y0=Math.max(0,Math.floor(mercY(north)*n)),y1=Math.min(n-1,Math.floor(mercY(south)*n));
+      if((x1-x0+1)*(y1-y0+1)>TILE_LIMIT)throw Error("Pavement fallback covers too large an area. Zoom closer.");
+      for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++)items.set(x+"/"+y,{x,y});
+    }
+    if(items.size>TILE_LIMIT)throw Error("Pavement fallback covers too large an area. Zoom closer.");
+    return [...items.values()];
+  }
+  async function loadTile(tile){
+    const key=tile.x+"/"+tile.y;
+    if(tileCache.has(key))return tileCache.get(key);
+    const task=(async()=>{
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);
+      try{
+        const url="https://tiles.openfreemap.org/planet/latest/"+TILE_Z+"/"+key+".pbf";
+        const res=await fetch(url,{signal:controller.signal,credentials:"omit"});
+        if(!res.ok)throw Error("Road tile service returned HTTP "+res.status+".");
+        let bytes=new Uint8Array(await res.arrayBuffer());
+        if(bytes[0]===31&&bytes[1]===139){
+          if(typeof DecompressionStream==="undefined")throw Error("Browser cannot decompress road tiles.");
+          bytes=new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+        }
+        return tileLines(bytes,tile.x,tile.y);
+      }catch(e){
+        if(controller.signal.aborted)throw Error("Road tile request timed out.");
+        throw e;
+      }finally{clearTimeout(timer);}
+    })();
+    tileCache.set(key,task);
+    task.catch(()=>{if(tileCache.get(key)===task)tileCache.delete(key);});
+    if(tileCache.size>80)tileCache.delete(tileCache.keys().next().value);
+    return task;
+  }
+  async function fallbackData(boxes){
+    const tiles=vectorTiles(boxes),lines=[];
+    // Keep simultaneous public tile requests bounded; fail the whole frame
+    // rather than silently export an incomplete set.
+    for(let i=0;i<tiles.length;i+=4){
+      const results=await Promise.all(tiles.slice(i,i+4).map(loadTile));
+      for(const result of results)lines.push(...result);
+    }
+    return {outlines:[],lines,source:"openfreemap"};
+  }
+  async function fetchData(boxes,withEstimates=true,refresh=false){
+    const base=JSON.stringify(boxes);
+    const key=(withEstimates?"mixed:":"mapped:")+base;
+    if(!withEstimates && cache.has("mixed:"+base)){
+      try{const previous=await cache.get("mixed:"+base);if(previous.source!=="openfreemap")return previous;}catch{}
+    }
+    if(refresh)cache.delete(key);
     if(cache.has(key)) return cache.get(key);
     const task=queue.catch(()=>{}).then(async()=>{
-      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),35000);
+      const controller=new AbortController();
+      const timer=setTimeout(()=>controller.abort(),withEstimates?14000:30000);
       try{
-        const url="https://overpass-api.de/api/interpreter?data="+encodeURIComponent(query(boxes));
-        const res=await fetch(url,{signal:controller.signal});
-        if(!res.ok) throw Error("OpenStreetMap service returned "+res.status+". Try again in a moment.");
-        const json=await res.json();
-        if(!Array.isArray(json.elements)||json.remark) throw Error("OpenStreetMap returned incomplete data. Try a smaller extent.");
-        return parse(json.elements);
+        // POST avoids long request URLs, and is recommended by the provider.
+        const res=await fetch(PAVEMENT_ENDPOINT,{
+          method:"POST",
+          headers:{"Content-Type":"application/x-www-form-urlencoded"},
+          body:"data="+encodeURIComponent(query(boxes,withEstimates)),
+          signal:controller.signal,
+          credentials:"omit"
+        });
+        if(!res.ok){
+          if(res.status===429)throw Error("Pavement service is busy (429). Wait a minute, then retry.");
+          if(res.status===502||res.status===503||res.status===504)throw Error("Pavement service is temporarily unavailable. Retry or use Google roads.");
+          throw Error("Pavement service returned HTTP "+res.status+". Retry or use Google roads.");
+        }
+        let json;
+        try{json=await res.json();}catch(e){
+          if(controller.signal.aborted)throw Error("Pavement request timed out. Retry or zoom closer.");
+          throw Error("Pavement service returned an unexpected response. Retry or use Google roads.");
+        }
+        if(!Array.isArray(json.elements)||json.remark) throw Error("Pavement data is incomplete. Zoom closer or retry.");
+        return {...parse(json.elements),source:"overpass"};
+      } catch(e) {
+        let error=e;
+        if(controller.signal.aborted||e.name==="AbortError"||e.name==="TimeoutError")error=Error("Pavement request timed out. Retry or zoom closer.");
+        else if(e.name==="TypeError")error=Error("Could not connect to pavement service. Retry or use Google roads.");
+        if(withEstimates){
+          clearTimeout(timer);
+          try{return await fallbackData(boxes);}
+          catch(tileError){throw Error(error.message+" Road tile fallback also unavailable. "+tileError.message);}
+        }
+        throw error;
       } finally {clearTimeout(timer);}
     });
-    queue=task.catch(()=>{}).then(()=>new Promise(r=>setTimeout(r,400)));
+    queue=task.catch(()=>{}).then(()=>new Promise(r=>setTimeout(r,500)));
     cache.set(key,task);
     task.catch(()=>{if(cache.get(key)===task)cache.delete(key);});
     if(cache.size>18)cache.delete(cache.keys().next().value);
@@ -1158,12 +1307,14 @@ const WhitePavement = (() => {
     }).join(""):"";
     return '<g class="estimated-road-widths">'+approx+'</g><g class="mapped-pavement-outlines">'+mapped+'</g>';
   }
-  const label=(data,withEstimates)=>data.outlines.length+" mapped outlines"+(withEstimates?" · "+data.lines.length+" estimated segments":" · mapped only");
-  function status(panel,msg,error=false){
+  const label=(data,withEstimates)=>data.source==="openfreemap"?"Estimated widths only · "+data.lines.length+" road segments":data.outlines.length+" mapped outlines"+(withEstimates?" · "+data.lines.length+" estimated segments":" · mapped only");
+  function status(panel,msg,error=false,estimatedFallback=false){
     const s=panel.pavementState;
     if(!s) return;
     s.message.textContent=msg;
     s.badge.classList.toggle("pavement-error",error);
+    s.actions.hidden=!error&&!estimatedFallback;
+    s.retry.textContent=estimatedFallback?"Retry detailed data":"Retry pavement";
   }
   function detach(panel){
     const s=panel.pavementState;
@@ -1178,11 +1329,31 @@ const WhitePavement = (() => {
     const badge=document.createElement("div"), message=document.createElement("div"), credit=document.createElement("a");
     badge.className="pavement-status";credit.href="https://www.openstreetmap.org/copyright";
     credit.target="_blank";credit.rel="noopener";credit.textContent="© OpenStreetMap contributors · osm.org/copyright";
-    badge.append(message,credit);
+    const actions=document.createElement("div"), retry=document.createElement("button"), fallback=document.createElement("button");
+    actions.className="pavement-actions";actions.hidden=true;
+    retry.type="button";retry.textContent="Retry pavement";
+    fallback.type="button";fallback.textContent="Use Google roads";
+    const estimated=document.createElement("button");
+    estimated.type="button";estimated.textContent="Try estimated";
+    estimated.hidden=mixed(panel);
+    actions.append(retry,estimated,fallback);
+    badge.append(message,credit,actions);
     panel.card.querySelector(".map-shell").append(badge);
     const overlay=new google.maps.OverlayView();
-    const state={badge,message,overlay,data:null,key:null,serial:0,timer:null};
+    const state={badge,message,credit,actions,retry,overlay,data:null,key:null,serial:0,timer:null,pendingKey:null,pending:null,failedKey:null,failedMessage:null};
     panel.pavementState=state;
+    retry.addEventListener("click",()=>{
+      try{ensure(panel,frame(panel,undefined,undefined,true),true).catch(()=>{});}
+      catch(e){status(panel,e.message,true);}
+    });
+    estimated.addEventListener("click",()=>{
+      const select=panel.card.querySelector(".map-type");
+      if(select){select.value="pavementMixed";select.dispatchEvent(new Event("change",{bubbles:true}));}
+    });
+    fallback.addEventListener("click",()=>{
+      const select=panel.card.querySelector(".map-type");
+      if(select){select.value="roadsOnlyWhite";select.dispatchEvent(new Event("change",{bubbles:true}));}
+    });
     overlay.onAdd=()=>{
       const svg=document.createElementNS(NS,"svg");
       svg.style.cssText="position:absolute;pointer-events:none;overflow:hidden;display:block;print-color-adjust:exact;";
@@ -1208,30 +1379,46 @@ const WhitePavement = (() => {
     status(panel,"Loading pavement…");
     schedule(panel);
   }
-  async function ensure(panel,f){
+  async function ensure(panel,f,force=false){
     const s=panel.pavementState;
     if(!s)return;
     clearTimeout(s.timer);
-    const serial=++s.serial;
     let boxes;
-    try{
-      boxes=bounds(f);
-      const key=JSON.stringify(boxes);
-      if(s.key===key && s.data){s.overlay.draw();return s.data;}
-      status(panel,"Loading pavement…");
-      s.data=null;s.key=null;if(s.svg)s.svg.innerHTML="";
-      const data=await fetchData(boxes);
-      if(panel.pavementState!==s||s.serial!==serial)return data;
-      s.data=data;s.key=key;s.overlay.draw();
-      status(panel, label(data,mixed(panel)));
-      return data;
-    }catch(e){
-      if(panel.pavementState===s&&s.serial===serial){
-        s.data=null;s.key=null;if(s.svg)s.svg.innerHTML="";
-        status(panel,e.message||"Pavement unavailable.",true);
+    try{boxes=bounds(f);}catch(e){status(panel,e.message,true);throw e;}
+    const key=JSON.stringify(boxes);
+    if(s.key===key && s.data && !(force&&s.data.source==="openfreemap")){s.overlay.draw();return s.data;}
+    const refresh=force&&s.data?.source==="openfreemap";
+    if(s.pendingKey===key && s.pending)return s.pending;
+    // Repeated map idle events must not endlessly retry a failing public API.
+    // A different viewport, explicit Retry, or export can request fresh data.
+    if(!force && s.failedKey===key){status(panel,s.failedMessage,true);throw Error(s.failedMessage);}
+    const serial=++s.serial;
+    status(panel,"Loading pavement…");
+    s.data=null;s.key=null;if(s.svg)s.svg.innerHTML="";
+    s.pendingKey=key;
+    const pending=(async()=>{
+      try{
+        const data=await fetchData(boxes,mixed(panel),refresh);
+        if(panel.pavementState!==s||s.serial!==serial)return data;
+        s.data=data;s.key=key;s.failedKey=null;s.failedMessage=null;s.overlay.draw();
+        s.credit.textContent=data.source==="openfreemap"?"OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors":"© OpenStreetMap contributors · osm.org/copyright";
+        status(panel, data.outlines.length===0 && !mixed(panel)
+          ? "No mapped pavement outlines here. Try mapped + estimated."
+          : label(data,mixed(panel)),false,data.source==="openfreemap");
+        return data;
+      }catch(e){
+        if(panel.pavementState===s&&s.serial===serial){
+          s.data=null;s.key=null;if(s.svg)s.svg.innerHTML="";
+          s.failedKey=key;s.failedMessage=e.message||"Pavement unavailable.";
+          status(panel,s.failedMessage,true);
+        }
+        throw e;
+      }finally{
+        if(panel.pavementState===s&&s.serial===serial){s.pendingKey=null;s.pending=null;}
       }
-      throw e;
-    }
+    })();
+    s.pending=pending;
+    return pending;
   }
   function schedule(panel){
     const s=panel.pavementState;
@@ -1245,17 +1432,17 @@ const WhitePavement = (() => {
   async function preparePrint(panel){
     if(!selected(panel))return;
     const f=frame(panel,undefined,undefined,true);
-    await ensure(panel,f);
+    await ensure(panel,f,Boolean(panel.pavementState?.failedKey));
     // Ensure a fresh, complete query for the actual print extent.
     if(panel.pavementState?.key!==JSON.stringify(bounds(frame(panel,undefined,undefined,true))))throw Error("Pavement map changed while preparing print.");
   }
   async function svgFor(panel,w,h){
     if(!selected(panel))return "";
-    const f=frame(panel,w,h,false), data=await fetchData(bounds(f));
+    const f=frame(panel,w,h,false), data=await fetchData(bounds(f),mixed(panel));
     return '<defs><clipPath id="pavement-frame"><rect width="'+w+'" height="'+h+'"/></clipPath></defs><g id="white-pavement" clip-path="url(#pavement-frame)">'+markup(data,f,mixed(panel))+'</g>'+
       '<g id="pavement-attribution"><rect x="2" y="'+Math.max(0,h-30)+'" width="270" height="28" fill="#fff" fill-opacity="0.92"/>'+
-      '<text x="6" y="'+Math.max(10,h-18)+'" font-size="9" fill="#111">© OpenStreetMap contributors · '+(mixed(panel)?"estimated widths included":"mapped only")+'</text><text x="6" y="'+Math.max(20,h-7)+'" font-size="8" fill="#111">openstreetmap.org/copyright</text></g>';
+      '<text x="6" y="'+Math.max(10,h-18)+'" font-size="9" fill="#111">© OpenStreetMap contributors · '+(data.source==="openfreemap"?"estimated widths only":mixed(panel)?"estimated widths included":"mapped only")+'</text><text x="6" y="'+Math.max(20,h-7)+'" font-size="8" fill="#111">'+(data.source==="openfreemap"?"OpenFreeMap · © OpenMapTiles · openstreetmap.org/copyright":"openstreetmap.org/copyright")+'</text></g>';
   }
-  return {selected,attach,detach,schedule,preparePrint,svgFor,frame,bounds,query,parse,widthMeters,markup,xy,meterPixels,joinRings};
+  return {selected,attach,detach,schedule,preparePrint,svgFor,frame,bounds,query,parse,widthMeters,markup,xy,meterPixels,joinRings,tileLines,vectorTiles};
 })();
 window.ScaleComparisons.pavement = WhitePavement;

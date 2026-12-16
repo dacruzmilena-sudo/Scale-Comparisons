@@ -619,3 +619,20 @@ body.print-preparing .print-calibration:not([hidden]) {
 
 body.print-preparing #map-grid,
 body.print-preparing .controls { pointer-events: none; }
+
+.pavement-actions:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.pavement-actions button {
+  font-size: 10px;
+  padding: 4px 6px;
+  color: #fff;
+  background: #25282e;
+  border: 1px solid #ffffff55;
+}
+.pavement-actions button:hover { background: #414750; }
+@media print { .pavement-actions { display: none !important; } }
+body.print-preparing .pavement-actions { display: none !important; }
