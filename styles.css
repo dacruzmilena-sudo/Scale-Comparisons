@@ -597,3 +597,25 @@ body.print-preparing .print-calibration:not([hidden]) {
     color: black;
   }
 }
+
+/* Pavement attribution and coverage are always visible when this view is on. */
+.pavement-status {
+  position: absolute;
+  z-index: 31;
+  top: 14px;
+  right: 14px;
+  max-width: 55%;
+  background: rgba(0,0,0,.82);
+  color: white;
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  print-color-adjust: exact;
+}
+.pavement-status a {color:#fff;text-decoration:underline;}
+.pavement-status.pavement-error {background:#742d2d;}
+
+body.print-preparing #map-grid,
+body.print-preparing .controls { pointer-events: none; }

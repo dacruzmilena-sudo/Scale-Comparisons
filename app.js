@@ -1,4 +1,4 @@
-const APP_VERSION = "physical-scale-v2";
+const APP_VERSION = "physical-scale-pavement-v3";
 const CSS_PIXELS_PER_INCH = 96;
 const EARTH_RADIUS_METERS = 6378137;
 const FEET_PER_MILE = 5280;
@@ -30,10 +30,12 @@ const MAP_VIEWS = {
     colorScheme: "DARK"
   },
   roadsOnlyWhite: {
-    label: "Roads Only (White)",
+    label: "Roads Only (White — Google styling)",
     mapTypeId: "hybrid",
     mapId: "c5eb7c67b72d5ac28afc71e2"
-  }
+  },
+  pavementMixed: { label: "White pavement (mapped + estimated)", mapTypeId: "satellite" },
+  pavementMapped: { label: "White pavement (mapped only)", mapTypeId: "satellite" }
 };
 
 // Paper sizes used by the site BEFORE opening the browser print dialog.
@@ -124,7 +126,7 @@ window.initApp = async function initApp() {
     DEFAULT_LOCATIONS.forEach((location) => addMapPanel(location));
 
     setStatus(
-      "Ready — 6 map views loaded. Ground scale is checked against the rendered map."
+      "Ready — 8 map views loaded. Ground scale is checked against the rendered map."
     );
   } catch (error) {
     console.error(error);
@@ -386,6 +388,7 @@ function attachPanelMapListeners(panel) {
     updatePanelOverlays(panel);
     updateScaleBar(panel);
     updatePanelFooter(panel);
+    WhitePavement.schedule(panel);
   });
 }
 
@@ -408,6 +411,7 @@ function switchMapView(panel, viewKey) {
   // A 2D Google Map's Map ID cannot be changed after creation,
   // so switching to/from a cloud style creates a fresh map in
   // the same tile while preserving center and scale.
+  WhitePavement.detach(panel);
   panel.scaleProbe?.setMap(null);
   google.maps.event.clearInstanceListeners(oldMap);
   mapElement.replaceChildren();
@@ -425,6 +429,7 @@ function switchMapView(panel, viewKey) {
 
   panel.currentViewKey = viewKey;
   attachPanelMapListeners(panel);
+  WhitePavement.attach(panel);
 
   // Re-apply the exact selected ground scale after the map is recreated.
   applyScaleToPanel(panel);
@@ -575,6 +580,7 @@ function addMapPanel(center) {
         return;
       }
 
+      WhitePavement.detach(panel);
       panel.scaleProbe?.setMap(null);
       google.maps.event.clearInstanceListeners(panel.map);
       panels.delete(id);
@@ -912,6 +918,13 @@ async function prepareMapsForPrint(sheet) {
   if (failed.length) throw new Error("Scale or page dimensions could not be verified for map(s) " +
     failed.map(panel => panel.card.dataset.tileNumber || panel.id).join(", ") +
     ". Try another map view or a less extreme scale.");
+  setStatus("Scale verified. Loading pavement for the full print extent…");
+  await Promise.all(Array.from(panels.values(), async panel => {
+    try { await WhitePavement.preparePrint(panel); }
+    catch(error) { throw Error("Map " + (panel.card.dataset.tileNumber || panel.id) + ": " + error.message); }
+  }));
+  await nextFrame();
+  if(Array.from(panels.values()).some(panel => scaleError(panel)>SCALE_TOLERANCE || !isPrintFrameCorrect(panel,sheet))) throw Error("Map scale or page size changed during preparation. Please export again.");
   for (const panel of panels.values()) {
     updatePanelOverlays(panel);
     updateScaleBar(panel);
@@ -962,3 +975,287 @@ function setStatus(
     isError
   );
 }
+
+// Independently sourced OpenStreetMap pavement geometry. No Google imagery is
+// sampled or traced. Mapped outlines and estimated widths stay distinguishable.
+const WhitePavement = (() => {
+  const R = 6378137, DEG = Math.PI / 180, NS = "http://www.w3.org/2000/svg";
+  const ROAD = "motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link";
+  const ROAD_RE = new RegExp("^(" + ROAD + ")$");
+  const WIDTHS = {motorway: 10, trunk: 10, primary: 10, secondary: 8, tertiary: 7,
+    unclassified: 6, residential: 6, living_street: 5, service: 4, road: 6};
+  const cache = new Map();
+  let queue = Promise.resolve();
+  const selected = panel => ["pavementMixed", "pavementMapped"].includes(panel.currentViewKey);
+  const mixed = panel => panel.currentViewKey === "pavementMixed";
+  const wrap = n => ((n + 180) % 360 + 360) % 360 - 180;
+  const mercY = lat => (1 - Math.asinh(Math.tan(Math.max(-85.05112878, Math.min(85.05112878, lat))*DEG))/Math.PI)/2;
+  const inverseY = y => Math.atan(Math.sinh(Math.PI*(1-2*y)))/DEG;
+  const xy = (p, f) => [
+    f.width/2 + wrap(p.lon - f.lng)/360*f.world,
+    f.height/2 + (mercY(p.lat)-mercY(f.lat))*f.world
+  ];
+  const meterPixels = (m, lat, world) => m*world/(2*Math.PI*R*Math.cos(lat*DEG));
+  const widthMeters = tags => {
+    const raw = String(tags.width || tags["width:carriageway"] || tags.est_width || "").trim();
+    let match = raw.match(/^(\d+(?:\.\d+)?)\s*(?:m|meters?|metres?)?$/i);
+    let w = match ? Number(match[1]) : NaN;
+    if (!match && (match = raw.match(/^(\d+(?:\.\d+)?)\s*(?:ft|feet|')\s*(?:(\d+(?:\.\d+)?)\s*(?:in|")?)?$/i))) {
+      w = Number(match[1])*0.3048 + Number(match[2] || 0)*0.0254;
+    }
+    if (w >= 1 && w <= 80) return w;
+    const lanes = Number(tags.lanes);
+    if (Number.isInteger(lanes) && lanes >= 1 && lanes <= 16) return lanes * 3.3;
+    const type = (tags.highway || "").replace(/_link$/, "");
+    if (tags.highway?.endsWith("_link") || tags.oneway === "yes") return Math.min(WIDTHS[type] || 6, 4.5);
+    return WIDTHS[type] || 6;
+  };
+  const allowed = tags => {
+    if (!ROAD_RE.test(tags["area:highway"] || tags.highway || "")) return false;
+    if (["parking_aisle", "driveway", "alley", "drive-through", "emergency_access"].includes(tags.service)) return false;
+    if (["yes","building_passage","culvert"].includes(tags.tunnel) || tags.location === "underground") return false;
+    if (/^(unpaved|gravel|fine_gravel|ground|dirt|earth|sand|mud|grass|compacted|woodchips|rock|pebblestone)$/.test(tags.surface || "")) return false;
+    return true;
+  };
+  const valid = p => p && Number.isFinite(p.lat) && Number.isFinite(p.lon);
+  const same = (a,b) => a && b && a.lat===b.lat && a.lon===b.lon;
+  const closed = a => a.length >= 4 && same(a[0],a[a.length-1]);
+  const geom = a => Array.isArray(a) && a.every(valid) ? a : [];
+  function joinRings(parts) {
+    const remaining = parts.map(p=>p.slice()).filter(p=>p.length>=2), rings=[];
+    while (remaining.length) {
+      let ring=remaining.pop();
+      while (!closed(ring)) {
+        const end=ring[ring.length-1];
+        const i=remaining.findIndex(p=>same(p[0],end)||same(p[p.length-1],end));
+        if(i<0) break;
+        let p=remaining.splice(i,1)[0];
+        if(!same(p[0],end)) p.reverse();
+        ring=ring.concat(p.slice(1));
+      }
+      if(closed(ring)) rings.push(ring);
+    }
+    return rings;
+  }
+  // All longitudes normalized relative to the test point, including dateline rings.
+  function inRing(p, ring) {
+    let inside=false;
+    for(let i=0,j=ring.length-1;i<ring.length;j=i++){
+      const a=ring[i], b=ring[j], ax=wrap(a.lon-p.lon), bx=wrap(b.lon-p.lon);
+      if ((a.lat>p.lat)!==(b.lat>p.lat) && 0 < ax+(bx-ax)*(p.lat-a.lat)/(b.lat-a.lat)) inside=!inside;
+    }
+    return inside;
+  }
+  function parse(elements) {
+    const outlines=[], lines=[], seen=new Set();
+    for(const e of elements){
+      const t=e.tags||{}, id=e.type+"/"+e.id;
+      if(seen.has(id)||!allowed(t)) continue;
+      seen.add(id);
+      if(e.type==="relation" && (t.type==="multipolygon" || t.type==="boundary") && (t["area:highway"] || t.area==="yes")){
+        const members=e.members||[];
+        const outer=joinRings(members.filter(m=>m.type==="way" && m.role!=="inner").map(m=>geom(m.geometry)));
+        const inner=joinRings(members.filter(m=>m.type==="way" && m.role==="inner").map(m=>geom(m.geometry)));
+        for(const ring of outer) outlines.push([ring,...inner.filter(h=>inRing(h[0],ring))]);
+      } else if(e.type==="way"){
+        const g=geom(e.geometry);
+        if((t["area:highway"]||t.area==="yes") && closed(g)) outlines.push([g]);
+        else if(!t["area:highway"] && t.area!=="yes" && g.length>=2) lines.push({points:g,width:widthMeters(t)});
+      }
+    }
+    // Suppress fallback centerlines where mapped pavement exists. Segment samples
+    // are only used near mapped polygons; original polygon holes stay unfilled.
+    if(!outlines.length) return {outlines,lines};
+    const boxes=outlines.map(rings=>{
+      let south=90,north=-90,west=180,east=-180;
+      for(const p of rings[0]){south=Math.min(south,p.lat);north=Math.max(north,p.lat);west=Math.min(west,p.lon);east=Math.max(east,p.lon);}
+      return {rings,south,north,west,east};
+    });
+    const uncovered=[];
+    for(const line of lines){
+      let part=[];
+      const flush=()=>{if(part.length>=2) uncovered.push({points:part,width:line.width});part=[];};
+      for(let i=1;i<line.points.length;i++){
+        const a=line.points[i-1],b=line.points[i], delta=wrap(b.lon-a.lon);
+        const candidates=boxes.filter(o=>Math.max(a.lat,b.lat)>=o.south && Math.min(a.lat,b.lat)<=o.north &&
+          (Math.abs(delta-(b.lon-a.lon))>1 || o.east-o.west>180 || (Math.max(a.lon,b.lon)>=o.west && Math.min(a.lon,b.lon)<=o.east)));
+        const metres=Math.hypot((b.lat-a.lat)*DEG*R,delta*DEG*R*Math.cos(a.lat*DEG));
+        const n=candidates.length?Math.max(1,Math.min(1000,Math.ceil(metres/8))):1;
+        const at=k=>({lat:a.lat+(b.lat-a.lat)*k,lon:wrap(a.lon+delta*k)});
+        for(let j=0;j<n;j++){
+          if(candidates.some(o=>inRing(at((j+0.5)/n),o.rings[0]))) {flush();continue;}
+          if(!part.length) part.push(at(j/n));
+          part.push(at((j+1)/n));
+        }
+      }
+      flush();
+    }
+    return {outlines,lines:uncovered};
+  }
+  function frame(panel,width,height,actual=false){
+    const center=panel.map.getCenter();
+    if(!center) throw Error("Map center is not ready.");
+    const rect=panel.map.getDiv().getBoundingClientRect();
+    const lat=center.lat(), lng=center.lng();
+    const world=actual ? panel.scaleProbe?.getProjection()?.getWorldWidth() : 256*2**zoomForScale(lat,getFeetPerInch());
+    if(!Number.isFinite(world)||world<=0) throw Error("Map projection is not ready.");
+    return {lat,lng,width:width??rect.width,height:height??rect.height,world};
+  }
+  function bounds(f){
+    const mpp=2*Math.PI*R*Math.cos(f.lat*DEG)/f.world;
+    const w=f.width*mpp/1000,h=f.height*mpp/1000;
+    if(w>35||h>35||w*h>600 || Math.abs(f.lat)>84) throw Error("Pavement view is too large. Use a closer scale or smaller sheet (max 35 km wide/high, 600 km²).");
+    const pad=200/mpp, dx=(f.width/2+pad)/f.world*360, dy=(f.height/2+pad)/f.world;
+    const roundDown=n=>Math.floor(n*200)/200, roundUp=n=>Math.ceil(n*200)/200;
+    const south=Math.max(-85,roundDown(inverseY(mercY(f.lat)+dy)));
+    const north=Math.min(85,roundUp(inverseY(mercY(f.lat)-dy)));
+    const west=roundDown(f.lng-dx),east=roundUp(f.lng+dx);
+    if(west<-180) return [[south,west+360,north,180],[south,-180,north,east]];
+    if(east>180) return [[south,west,north,180],[south,-180,north,east-360]];
+    return [[south,west,north,east]];
+  }
+  function query(boxes){
+    const parts=boxes.flatMap(box=>{
+      const b="("+box.join(",")+")";
+      return [
+        'way["highway"~"^('+ROAD+')$"]'+b+';',
+        'way["area:highway"~"^('+ROAD+')$"]'+b+';',
+        'relation["area:highway"~"^('+ROAD+')$"]'+b+';',
+        'relation["highway"~"^('+ROAD+')$"]["area"="yes"]'+b+';'
+      ];
+    });
+    return "[out:json][timeout:25];("+parts.join("")+");out geom;";
+  }
+  async function fetchData(boxes){
+    const key=JSON.stringify(boxes);
+    if(cache.has(key)) return cache.get(key);
+    const task=queue.catch(()=>{}).then(async()=>{
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),35000);
+      try{
+        const url="https://overpass-api.de/api/interpreter?data="+encodeURIComponent(query(boxes));
+        const res=await fetch(url,{signal:controller.signal});
+        if(!res.ok) throw Error("OpenStreetMap service returned "+res.status+". Try again in a moment.");
+        const json=await res.json();
+        if(!Array.isArray(json.elements)||json.remark) throw Error("OpenStreetMap returned incomplete data. Try a smaller extent.");
+        return parse(json.elements);
+      } finally {clearTimeout(timer);}
+    });
+    queue=task.catch(()=>{}).then(()=>new Promise(r=>setTimeout(r,400)));
+    cache.set(key,task);
+    task.catch(()=>{if(cache.get(key)===task)cache.delete(key);});
+    if(cache.size>18)cache.delete(cache.keys().next().value);
+    return task;
+  }
+  function markup(data,f,withEstimates){
+    const num=n=>Number(n.toFixed(3));
+    const path=points=>points.map((p,i)=>{
+      const [x,y]=xy(p,f);return (i?"L":"M")+num(x)+" "+num(y);
+    }).join("");
+    const mapped=data.outlines.map(rings=>'<path fill="#fff" fill-rule="evenodd" d="'+rings.map(r=>path(r)+"Z").join("")+'"/>').join("");
+    const approx=withEstimates?data.lines.map(line=>{
+      const width=meterPixels(line.width,line.points[Math.floor(line.points.length/2)].lat,f.world);
+      return '<path fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="'+num(width)+'" d="'+path(line.points)+'"/>';
+    }).join(""):"";
+    return '<g class="estimated-road-widths">'+approx+'</g><g class="mapped-pavement-outlines">'+mapped+'</g>';
+  }
+  const label=(data,withEstimates)=>data.outlines.length+" mapped outlines"+(withEstimates?" · "+data.lines.length+" estimated segments":" · mapped only");
+  function status(panel,msg,error=false){
+    const s=panel.pavementState;
+    if(!s) return;
+    s.message.textContent=msg;
+    s.badge.classList.toggle("pavement-error",error);
+  }
+  function detach(panel){
+    const s=panel.pavementState;
+    if(!s)return;
+    clearTimeout(s.timer);
+    s.overlay.setMap(null);
+    s.badge.remove();
+    panel.pavementState=null;
+  }
+  function attach(panel){
+    if(!selected(panel))return;
+    const badge=document.createElement("div"), message=document.createElement("div"), credit=document.createElement("a");
+    badge.className="pavement-status";credit.href="https://www.openstreetmap.org/copyright";
+    credit.target="_blank";credit.rel="noopener";credit.textContent="© OpenStreetMap contributors · osm.org/copyright";
+    badge.append(message,credit);
+    panel.card.querySelector(".map-shell").append(badge);
+    const overlay=new google.maps.OverlayView();
+    const state={badge,message,overlay,data:null,key:null,serial:0,timer:null};
+    panel.pavementState=state;
+    overlay.onAdd=()=>{
+      const svg=document.createElementNS(NS,"svg");
+      svg.style.cssText="position:absolute;pointer-events:none;overflow:hidden;display:block;print-color-adjust:exact;";
+      svg.setAttribute("aria-hidden","true");
+      overlay.getPanes().overlayLayer.append(svg);
+      state.svg=svg;
+    };
+    overlay.draw=()=>{
+      if(!state.svg||!state.data)return;
+      try{
+        const f=frame(panel,undefined,undefined,true);
+        const point=overlay.getProjection().fromLatLngToDivPixel(panel.map.getCenter());
+        if(!point)return;
+        const svg=state.svg;
+        svg.style.left=(point.x-f.width/2)+"px";svg.style.top=(point.y-f.height/2)+"px";
+        svg.setAttribute("width",f.width);svg.setAttribute("height",f.height);
+        svg.setAttribute("viewBox","0 0 "+f.width+" "+f.height);
+        svg.innerHTML=markup(state.data,f,mixed(panel));
+      }catch{}
+    };
+    overlay.onRemove=()=>state.svg?.remove();
+    overlay.setMap(panel.map);
+    status(panel,"Loading pavement…");
+    schedule(panel);
+  }
+  async function ensure(panel,f){
+    const s=panel.pavementState;
+    if(!s)return;
+    clearTimeout(s.timer);
+    const serial=++s.serial;
+    let boxes;
+    try{
+      boxes=bounds(f);
+      const key=JSON.stringify(boxes);
+      if(s.key===key && s.data){s.overlay.draw();return s.data;}
+      status(panel,"Loading pavement…");
+      s.data=null;s.key=null;if(s.svg)s.svg.innerHTML="";
+      const data=await fetchData(boxes);
+      if(panel.pavementState!==s||s.serial!==serial)return data;
+      s.data=data;s.key=key;s.overlay.draw();
+      status(panel, label(data,mixed(panel)));
+      return data;
+    }catch(e){
+      if(panel.pavementState===s&&s.serial===serial){
+        s.data=null;s.key=null;if(s.svg)s.svg.innerHTML="";
+        status(panel,e.message||"Pavement unavailable.",true);
+      }
+      throw e;
+    }
+  }
+  function schedule(panel){
+    const s=panel.pavementState;
+    if(!s || document.body.classList.contains("print-preparing"))return;
+    clearTimeout(s.timer);
+    s.timer=setTimeout(()=>{
+      try{ensure(panel,frame(panel,undefined,undefined,true)).catch(()=>{});}
+      catch(e){status(panel,e.message,true);}
+    },650);
+  }
+  async function preparePrint(panel){
+    if(!selected(panel))return;
+    const f=frame(panel,undefined,undefined,true);
+    await ensure(panel,f);
+    // Ensure a fresh, complete query for the actual print extent.
+    if(panel.pavementState?.key!==JSON.stringify(bounds(frame(panel,undefined,undefined,true))))throw Error("Pavement map changed while preparing print.");
+  }
+  async function svgFor(panel,w,h){
+    if(!selected(panel))return "";
+    const f=frame(panel,w,h,false), data=await fetchData(bounds(f));
+    return '<defs><clipPath id="pavement-frame"><rect width="'+w+'" height="'+h+'"/></clipPath></defs><g id="white-pavement" clip-path="url(#pavement-frame)">'+markup(data,f,mixed(panel))+'</g>'+
+      '<g id="pavement-attribution"><rect x="2" y="'+Math.max(0,h-30)+'" width="270" height="28" fill="#fff" fill-opacity="0.92"/>'+
+      '<text x="6" y="'+Math.max(10,h-18)+'" font-size="9" fill="#111">© OpenStreetMap contributors · '+(mixed(panel)?"estimated widths included":"mapped only")+'</text><text x="6" y="'+Math.max(20,h-7)+'" font-size="8" fill="#111">openstreetmap.org/copyright</text></g>';
+  }
+  return {selected,attach,detach,schedule,preparePrint,svgFor,frame,bounds,query,parse,widthMeters,markup,xy,meterPixels,joinRings};
+})();
+window.ScaleComparisons.pavement = WhitePavement;

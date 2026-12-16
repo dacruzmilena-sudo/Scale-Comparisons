@@ -91,7 +91,7 @@
     `;
   }
 
-  function buildSvgForCard(card) {
+  function buildSvgForCard(card, pavementMarkup = "") {
     const shell = card.querySelector(".map-shell");
 
     if (!shell) {
@@ -121,7 +121,7 @@
       isEnabled(overlay.checkboxId)
     );
 
-    if (activeOverlays.length === 0) {
+    if (activeOverlays.length === 0 && !pavementMarkup) {
       throw new Error(
         "Turn on at least one circle or diamond before exporting."
       );
@@ -146,6 +146,7 @@
     SVG artboard matches the ${printFrame ? "selected print map area (excluding page margins and footer)" : "current map frame"}.
   </desc>
 
+  ${pavementMarkup}
   ${shapes}
   ${document.getElementById("print-ruler")?.checked
     ? '<g id="calibration-ruler" stroke="#000" fill="none" stroke-width="1"><path d="M8 8V20M8 14H104M104 8V20"/><text x="8" y="33" stroke="none" fill="#000" font-size="11">1 inch (25.4 mm)</text></g>'
@@ -176,9 +177,32 @@
     }, 1000);
   }
 
-  function exportCard(card) {
+  async function exportCard(card) {
+    const button = card.querySelector(".vector-export-button");
+    if (button?.disabled) return;
+    if (button) {button.disabled=true;button.textContent="Preparing SVG…";}
     try {
-      const svg = buildSvgForCard(card);
+      const api=window.ScaleComparisons;
+      const panel=api.getPanel(card);
+      let pavementMarkup="";
+      if (panel && api.pavement?.selected(panel)) {
+        if(!api.validScaleInput() || api.scaleError(panel)>api.SCALE_TOLERANCE) throw Error("Map scale has not been verified.");
+        const rect=card.querySelector(".map-shell").getBoundingClientRect();
+        const sheet=api.getSelectedPrintSheet();
+        const printFrame=document.getElementById("svg-frame")?.value!=="tile";
+        const w=printFrame?sheet.mapWidth*96:rect.width;
+        const h=printFrame?sheet.mapHeight*96:rect.height;
+        const before=panel.map.getCenter(), scale=api.getFeetPerInch(), view=panel.currentViewKey;
+        const center=[before.lat(),before.lng()];
+        pavementMarkup=await api.pavement.svgFor(panel,w,h);
+        const after=panel.map.getCenter();
+        const nowSheet=api.getSelectedPrintSheet(),nowRect=card.querySelector(".map-shell").getBoundingClientRect();
+        if(panel.currentViewKey!==view || api.getFeetPerInch()!==scale || after.lat()!==center[0] || after.lng()!==center[1] ||
+          printFrame!==(document.getElementById("svg-frame")?.value!=="tile") ||
+          Math.abs(w-(printFrame?nowSheet.mapWidth*96:nowRect.width))>.01 ||
+          Math.abs(h-(printFrame?nowSheet.mapHeight*96:nowRect.height))>.01) throw Error("Map or export frame changed. Please export again.");
+      }
+      const svg = buildSvgForCard(card,pavementMarkup);
 
       const mapNumber =
         card.dataset.tileNumber ||
@@ -196,7 +220,7 @@
     } catch (error) {
       console.error(error);
       alert(error.message);
-    }
+    } finally { if(button){button.disabled=false;button.textContent="Export SVG";} }
   }
 
   function addExportButton(card) {
@@ -219,7 +243,7 @@
     button.className = "vector-export-button";
     button.textContent = "Export SVG";
     button.title =
-      "Download editable distance overlays only, at the selected physical scale; not the Google basemap";
+      "Download editable distance and selected white pavement overlays at the selected physical scale; not the Google basemap";
 
     button.addEventListener("click", (event) => {
       event.preventDefault();
